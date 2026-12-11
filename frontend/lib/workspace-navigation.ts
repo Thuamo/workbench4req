@@ -3,22 +3,22 @@
 import {useEffect,useRef,useState} from 'react';
 import type {PageKey} from '../components/workbench';
 
-export type WorkspaceRoute={page:PageKey;id:string;tab?:string;pack?:string};
+export type WorkspaceRoute={page:PageKey;id:string;tab?:string;pack?:string;focusRun?:string};
 type Entry={route:WorkspaceRoute;previous?:WorkspaceRoute;trail:string;position:number};
 type Guard={request:(action:()=>void)=>void;isDirty:()=>boolean};
 const home:WorkspaceRoute={page:'dashboard',id:''};
 const routeTabs:Partial<Record<PageKey,readonly string[]>>={
   requirements:['business','tasks','relations','graph'],
   requirement:['overview','tasks','documents','materials','analysis','history',
-    'clarification-tasks','clarification-documents','clarification-analysis',
+    'clarification-tasks','clarification-documents','clarification-analysis','clarification-capabilities',
     'specification-tasks','specification-documents','specification-history',
     'consolidation-tasks','consolidation-documents'],
   clarification:['tasks','stats'],
   task:['overview','documents','analysis','process','requirements'],
 };
 
-function routeHash({page,id,tab,pack}:WorkspaceRoute){
-  return '#'+new URLSearchParams({page,...(id?{id}:{}),...(tab?{tab}:{}),...(pack?{pack}:{})});
+function routeHash({page,id,tab,pack,focusRun}:WorkspaceRoute){
+  return '#'+new URLSearchParams({page,...(id?{id}:{}),...(tab?{tab}:{}),...(pack?{pack}:{}),...(focusRun?{focusRun}:{})});
 }
 
 function readRoute(allowed:ReadonlySet<string>):WorkspaceRoute{
@@ -28,7 +28,8 @@ function readRoute(allowed:ReadonlySet<string>):WorkspaceRoute{
   const key=page as PageKey;
   const tab=params.get('tab');
   return {page:key,id:params.get('id')||'',tab:tab&&routeTabs[key]?.includes(tab)?tab:undefined,
-    pack:key==='requirement'?params.get('pack')||undefined:undefined};
+    pack:key==='requirement'?params.get('pack')||undefined:undefined,
+    focusRun:key==='requirement'&&(tab==='clarification-analysis'||tab==='clarification-capabilities')?params.get('focusRun')||undefined:undefined};
 }
 
 function newEntry(route:WorkspaceRoute):Entry {
@@ -116,8 +117,8 @@ export function useWorkspaceNavigation(allowed:ReadonlySet<string>,guard:Guard){
     const displayed=current.current;
     if(!displayed||!routeTabs[displayed.route.page]?.includes(tab))return;
     const selectedPack=pack??displayed.route.pack;
-    if(displayed.route.tab===tab&&displayed.route.pack===selectedPack)return;
-    const next={...displayed,route:{...displayed.route,tab,pack:selectedPack}};
+    if(displayed.route.tab===tab&&displayed.route.pack===selectedPack&&!displayed.route.focusRun)return;
+    const next={...displayed,route:{...displayed.route,tab,pack:selectedPack,focusRun:undefined}};
     writeEntry(next,true);
     show(next,false);
   }

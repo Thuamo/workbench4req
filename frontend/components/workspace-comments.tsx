@@ -26,14 +26,16 @@ export function WorkspaceComments({endpoint,userId,visible,comments,isLoading,er
   const entries=useMemo(()=>[...(draft?[{id:draftId,target:draft}]:[]),...(comments||[]).map(comment=>({id:comment.id,target:comment,comment}))],[comments,draft]);
 
   useEffect(()=>{
-    const root=manuscript.current?.querySelector<HTMLElement>('.tiptap');
+    const host=manuscript.current;
     const notes=list.current;
-    if (!visible || !root || !notes || !entries.length) return;
+    if (!visible || !host || !notes || !entries.length) return;
     const cards=Array.from(notes.querySelectorAll<HTMLElement>('[data-comment-note]'));
     let frame=0;
 
     function measure() {
-      const index=indexCommentText(root!);
+      const root=host!.querySelector<HTMLElement>('.tiptap');
+      if (!root) return;
+      const index=indexCommentText(root);
       const top=notes!.getBoundingClientRect().top;
       const heights=new Map(cards.map(card=>[card.dataset.commentNote,Math.ceil(card.getBoundingClientRect().height)]));
       const sorted=entries.map(entry=>{
@@ -54,9 +56,9 @@ export function WorkspaceComments({endpoint,userId,visible,comments,isLoading,er
     function schedule() {cancelAnimationFrame(frame);frame=requestAnimationFrame(measure);}
     const resize=new ResizeObserver(schedule);
     const mutations=new MutationObserver(schedule);
-    resize.observe(root);resize.observe(notes);
+    resize.observe(host);resize.observe(notes);
     for (const card of cards) resize.observe(card);
-    mutations.observe(root,{subtree:true,characterData:true,childList:true});
+    mutations.observe(host,{subtree:true,characterData:true,childList:true});
     schedule();
     return ()=>{cancelAnimationFrame(frame);resize.disconnect();mutations.disconnect();};
   },[entries,manuscript,visible]);

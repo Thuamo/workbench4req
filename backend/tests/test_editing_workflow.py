@@ -3,12 +3,13 @@ from conftest import ready_source
 import io
 import json
 import zipfile
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 from sqlalchemy import select, func
 from app.db import SessionLocal
-from app.models import AgentRun, Skill, Outbox, DocumentVersion, Document, ModelConfig
+from app.models import AgentRun, Skill, Outbox, DocumentVersion, Document, ModelConfig, Question
 from app.security import cipher
 from app.worker import process_one
 
@@ -152,6 +153,68 @@ def test_requirement_candidate_operations_in_list_are_idempotent(setup):
     assert questions.status_code==200,questions.text
     assert questions.json()['questions'][0]['requirement_id']==requirement['id']
     assert member.post(path+'/save-questions',json={'selected_indices':[0]}).json()['questions']==[]
+
+
+def test_pack_clarification_rollup_is_optional_deduplicated_and_tracks_changed_sources(setup):
+    clients, _ = setup
+    member, owner_id = clients['member']
+    requirement = member.post('/requirements', json={'number': 'GAP-1', 'title': '操作记录'}).json()
+    root = f"/requirements/{requirement['id']}"
+    pack_id = member.post(root + '/packs', json={'name': '记录留存'}).json()['id']
+    endpoint = f'{root}/packs/{pack_id}/clarification-items'
+    times = iter(datetime(2026, 1, 1) + timedelta(seconds=index) for index in range(5))
+
+    def completed_run(pack, description, label, excerpt):
+        with SessionLocal() as db:
+            skill = db.scalar(select(Skill).where(Skill.command=='/澄清计划'))
+            run = AgentRun(owner_id=owner_id, skill_version_id=skill.current_version_id, status='completed', created_at=next(times),
+                inputs={'requirement_id': requirement['id'], '_requirement_pack_id': pack},
+                result={'clarification': {'questions': [
+                    {'description': description, 'target': '业务方', 'blocking': True, 'source_citation_id': label},
+                ]}}, citations=[{'citation_id': label, 'title': '业务资料', 'version': label, 'excerpt': excerpt}])
+            db.add(run)
+            db.flush()
+            run_id = run.id
+            db.commit()
+            return run_id
+
+    first = completed_run(pack_id, '记录保留多久？', 'V1.0', '保存期限待明确')
+    repeated = completed_run(pack_id, ' 记录保留多久? ', 'V1.1', '保存期限待明确')
+    other = completed_run(requirement['id'], '记录保留多久？', 'V2.0', '独立需求包的资料')
+    result = member.get(endpoint).json()
+    assert [run['id'] for run in result['runs']] == [repeated, first]
+    row, = result['items']
+    assert row['first_run_id'] == first and row['run_ids'] == [first, repeated]
+    assert [source['version'] for source in row['sources']] == ['V1.1', 'V1.0']
+    assert row['high_priority'] and not row['focused'] and not row['conclusion']
+    assert all(item['id'] not in ('run:'+first, 'run:'+repeated, 'run:'+other) for item in member.get('/work-items').json())
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Question)) == 0
+
+    item_url = endpoint + '/' + row['id']
+    assert clients['other'][0].get(endpoint).status_code == 404
+    assert clients['other'][0].patch(item_url, json={'focused': True}).status_code == 404
+    assert member.patch(item_url, json={'focused': True}).status_code == 200
+    assert member.get(endpoint).json()['items'][0]['focused']
+    assert member.get(root+'/workspace').json()['unresolved_questions'] == 0
+    conclusion = {'conclusion': '保留三年', 'expected_conclusion': ''}
+    assert member.patch(item_url, json=conclusion).status_code == 200
+    assert member.patch(item_url, json=conclusion).status_code == 200
+    assert member.patch(item_url, json={**conclusion, 'conclusion': '保留一年'}).status_code == 409
+    with SessionLocal() as db:
+        question, = db.scalars(select(Question)).all()
+        assert question.status == 'confirmed' and question.conclusion == '保留三年'
+        assert question.evidence['requirement_pack_id'] == pack_id
+
+    completed_run(pack_id, '记录保留多久？', 'V1.2', '保存期限待明确')
+    assert not member.get(endpoint).json()['items'][0]['conclusion_changed']
+    completed_run(pack_id, '记录保留多久？', 'V1.3', '拟调整为保存五年')
+    updated, = member.get(endpoint).json()['items']
+    assert updated['conclusion_changed'] and updated['conclusion'] == '保留三年'
+    assert member.patch(item_url, json={**conclusion, 'expected_conclusion': '保留三年'}).status_code == 200
+    assert not member.get(endpoint).json()['items'][0]['conclusion_changed']
+    sibling, = member.get(f"{root}/packs/{requirement['id']}/clarification-items").json()['items']
+    assert sibling['run_ids'] == [other] and not sibling['conclusion'] and not sibling['focused']
 
 
 def test_legacy_unlinked_run_saves_independently_then_explicitly_associates(setup):

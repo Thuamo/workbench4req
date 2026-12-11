@@ -129,6 +129,7 @@ def task_record(db,run,user,detail=False):
     selected_workflow=workflow(version.config)
     from .requirement_packs import run_pack_id, workflow_stage
     pack = {'pack_id':run_pack_id(rid,run.inputs),
+            'capability_analysis': bool(run.inputs.get('_capability_analysis')),
             'pack_stage':run.inputs.get('_requirement_stage') or workflow_stage(selected_workflow)}
     code,label,action=run_stage(run,selected_workflow,db)
     if selected_workflow=='ledger_fill' and run.status=='completed':code,label,action=('completed','已确认入表','查看澄清计划') if run.result.get('saved_ledger_task_id') else ('analysis_ready','填报内容待确认','核对24列并确认入表')
@@ -153,7 +154,8 @@ def task_record(db,run,user,detail=False):
         if not rid:
             suggestions=ledger_matches(db,user,{'需求编号':run.inputs.get('task','')+' '+ ' '.join(d['document']['title']+' '+d['version']['filename'] for d in docs if d['role']=='input')})
         return {**task_record(db,run,user),'documents':docs,'requirement_candidates':suggestions}
-    return {**record(run),**pack,'requirement_id':rid,'requirement':record(requirement) if requirement else None,'task_revision':context.revision if context else 1,'needs_review':bool(context and context.needs_review),'workflow':selected_workflow,'skill_name':skill.name,'requirement_skill_task':requirement_skill_task,'business_completed':completed,'stage':code,'stage_label':label,'next_action':action,'output_count':len({d['document']['id'] for d in docs if d['role']=='output'}),**({'documents':docs} if detail else {})}
+    retry_requested=run.status=='running' and db.scalar(select(Outbox.status).where(Outbox.kind=='agent',Outbox.resource_id==run.id))=='retry_requested'
+    return {**record(run),**pack,'requirement_id':rid,'requirement':record(requirement) if requirement else None,'task_revision':context.revision if context else 1,'needs_review':bool(context and context.needs_review),'workflow':selected_workflow,'skill_name':skill.name,'requirement_skill_task':requirement_skill_task,'business_completed':completed,'stage':code,'stage_label':label,'next_action':action,'retry_requested':retry_requested,'output_count':len({d['document']['id'] for d in docs if d['role']=='output'}),**({'documents':docs} if detail else {})}
 
 
 def associate_task(db,run,user,requirement_id,expected_revision):

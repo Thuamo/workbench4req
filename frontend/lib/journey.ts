@@ -1,6 +1,24 @@
 import type {Version,Run} from './types';
-export type Destination={page:string;id:string;document_id?:string};
-export type WorkItem={id:string;title:string;stage:string;label:string;action:string;created_at:string;destination:Destination;requirement_id?:string};
+export type Destination={page:string;id:string;document_id?:string|null;tab?:string;pack?:string|null};
+export type WorkItem={id:string;title:string;stage:string;label:string;action:string;created_at:string;updated_at?:string;destination:Destination;requirement_id?:string|null;requirement_numbers?:string[]};
+
+const reviewStages=new Set(['version_confirmed','review_todo','reviewing','returned','publishing','publish_failed']);
+export function workCategory(stage:string) {
+  return stage==='clarification'?'clarification':reviewStages.has(stage)?'review':'editing';
+}
+
+const shanghaiDay=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
+const shanghaiClock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+export function workbenchTime(value:string) {
+  const stamp=new Date(/(?:Z|[+-]\d\d:\d\d)$/i.test(value)?value:value+'Z');
+  if (!Number.isFinite(stamp.getTime())) return '—';
+  const day=shanghaiDay.format(stamp);
+  const now=Date.now();
+  const clock=shanghaiClock.format(stamp);
+  if (day===shanghaiDay.format(now)) return '今天 '+clock;
+  if (day===shanghaiDay.format(now-86400000)) return '昨天 '+clock;
+  return day;
+}
 export function versionStage(v:Version){
  if(v.parse_status==='failed')return '资料解析失败';
  if(v.parse_status!=='ready')return '资料解析中';

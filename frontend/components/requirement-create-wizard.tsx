@@ -21,8 +21,6 @@ export function RequirementCreateWizard({close, done}: {
   const [number, setNumber] = useState('');
   const [title, setTitle] = useState('');
   const [system, setSystem] = useState('');
-  const [initializeTasks, setInitializeTasks] = useState(true);
-  const [createClarification, setCreateClarification] = useState(true);
   const [uploaded, setUploaded] = useState<Source | null>(null);
   const [existingId, setExistingId] = useState('');
   const [busy, setBusy] = useState<'upload' | 'retry' | 'save' | null>(null);
@@ -91,15 +89,15 @@ export function RequirementCreateWizard({close, done}: {
     event.preventDefault();
     if (busyRef.current) return;
     setError('');
-    if (!number.trim() || !title.trim() || (initializeTasks && !system.trim())) {
-      setError(initializeTasks ? '请填写需求编号、需求名称和系统。' : '请填写需求编号和需求名称。');
+    if (!number.trim() || !title.trim() || !system.trim()) {
+      setError('请填写需求编号、需求名称和系统。');
       return;
     }
-    if (initializeTasks && !source) {
+    if (!source) {
       setError('请先上传文档或选择已有文档。');
       return;
     }
-    if (source && source.parse_status !== 'ready') {
+    if (source.parse_status !== 'ready') {
       setError('请等待文档解析完成，或重新选择文件。');
       return;
     }
@@ -114,11 +112,9 @@ export function RequirementCreateWizard({close, done}: {
       const result = await api<Requirement>('/requirements/create-from-wizard', 'POST', {
         requirement: {
           number: number.trim(), title: title.trim(),
-          tags: system.trim() ? {系统: [system.trim()]} : {},
-          source_version_id: source?.id ?? null,
+          tags: {系统: [system.trim()]},
+          source_version_id: source.id,
         },
-        initialize_tasks: initializeTasks,
-        create_clarification: createClarification,
       });
       void query.invalidateQueries();
       close();
@@ -166,17 +162,12 @@ export function RequirementCreateWizard({close, done}: {
           </details>
           <label>需求编号<input required maxLength={80} value={number} onChange={e => setNumber(e.target.value)}/></label>
           <label>需求名称<input required maxLength={300} value={title} onChange={e => setTitle(e.target.value)}/></label>
-          <label>系统<input required={initializeTasks} maxLength={200} value={system} onChange={e => setSystem(e.target.value)}/></label>
-          <label className="checkbox-label"><input type="checkbox" checked={initializeTasks}
-            onChange={e => setInitializeTasks(e.target.checked)}/>是否初始化基础任务</label>
-          <label className="checkbox-label"><input type="checkbox" checked={createClarification}
-            onChange={e => setCreateClarification(e.target.checked)}/>是否生成澄清计划</label>
+          <label>系统<input required maxLength={200} value={system} onChange={e => setSystem(e.target.value)}/></label>
         </> : <>
           <p><strong>{number.trim()} · {title.trim()}</strong></p>
           {system.trim() && <p>系统：{system.trim()}</p>}
           {source && <p>需求文档：{source.filename}</p>}
-          <p>{initializeTasks ? '初始化四项基础任务' : '不初始化基础任务'}</p>
-          <p>{createClarification ? '生成澄清计划' : '不生成澄清计划'}</p>
+          <p>创建后将自动初始化四项基础任务并生成澄清计划。</p>
         </>}
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>

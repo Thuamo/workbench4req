@@ -9,6 +9,7 @@ import math
 import re
 from collections import Counter
 from functools import lru_cache
+from itertools import groupby
 from fastapi import HTTPException
 from sqlalchemy import select
 from ..models import (DEVELOPMENT_MEMBER, Document, DocumentVersion, KnowledgeBase, Chunk, IndexBuild,
@@ -24,6 +25,9 @@ from .ai import embeddings
 STOP=set('的 了 是 在 与 和 或 及 中 下 有 哪些 什么 如何 为什么 怎么 请 一下 内容 需求 大致 相关 进行 一个 是否 系统 业务'.split())
 MODE_NAMES={'knowledge':'知识查询','compare':'跨文档及版本比较','analysis':'需求分析辅助'}
 SCOPE_NAMES={'formal':'正式知识','mine':'我的已解析资料','selected':'所选文件'}
+OVERVIEW=re.compile(r'主要|大致|概述|概要|介绍|总结|梳理|(?:需求|业务|改造|变更|核心)内容|做什么')
+BUSINESS_SECTION=re.compile(r'业务背景|现状分析|业务目标|涉及系统|需求描述|业务需求|功能需求|业务流程|需求范围|业务规则')
+COVER_FIELDS={'文件编号','文档编号','需求部门','作者','审核人','审批人','最后修改日期','最后审批日期','编制日期'}
 
 
 def terms(text):
@@ -138,6 +142,37 @@ def number_candidates(rows,ids):
     return exact or [r for r in rows if not numbers(r.get('title','')+' '+r.get('filename','')) and ids<=numbers(r['excerpt'])]
 
 
+def business_overview_passages(rows):
+    """Keep indexed body passages in document order for a numbered requirement overview."""
+    cover_fields={}
+    for row in rows:
+        table=re.match(r'(.+ / 表\d+)/R\d+C\d+$',row['locator'])
+        field=re.sub(r'\s+','',row['excerpt']).rstrip(':：')
+        if table and field in COVER_FIELDS:
+            cover_fields.setdefault(table[1],set()).add(field)
+    cover_tables={table for table,fields in cover_fields.items() if len(fields)>1}
+    body_start=next((i for i,row in enumerate(rows) if BUSINESS_SECTION.search(row['locator'].split(' / ',1)[0])
+                     or (len(row['excerpt'])<=60 and BUSINESS_SECTION.match(row['excerpt'].lstrip('# 一二三四五六七八九十0123456789、.（）()')))),None)
+    body=[row for row in rows[body_start or 0:] if row['locator'].rsplit('/R',1)[0] not in cover_tables]
+    if body_start is None and not any(len(row['excerpt'])>=32 for row in body):
+        return []
+    passages=[]
+    current=[];size=0
+    for row in body:
+        if current and size+len(row['excerpt'])+2>1800:
+            passages.append(current)
+            current=[];size=0
+        current.append(row);size+=len(row['excerpt'])+2
+    if current: passages.append(current)
+    if len(passages)>3:
+        passages=[passages[0],passages[len(passages)//2],passages[-1]]
+    return [{**part[0],
+             'citation_id':f"{part[0]['document_version_id']}:overview:{digest('|'.join(r['citation_id'] for r in part))[:16]}",
+             'locator':part[0]['locator'] if len(part)==1 else part[0]['locator']+' 至 '+part[-1]['locator'],
+             'excerpt':'\n\n'.join(row['excerpt'] for row in part),
+             'role':'primary_business_body'} for part in passages]
+
+
 def rank(rows,query,limit=14):
     query_terms=set(terms(query));ids=numbers(query)
     if not query_terms and not ids: return []
@@ -250,17 +285,25 @@ def collect(db,user,data,history,base_ids=None,can_search=True,can_read=True,inc
         if not can_search and not data.comparison_version_ids: raise HTTPException(422,'当前技能不支持检索，请明确选择两个比较文件')
         evidence,detail=comparison(db,user,data,base_ids);return evidence,{**meta,**detail}
     query=query_context(data.content,history);meta['resolved_query']=query
+    ids=numbers(query)
+    numbered_overview=data.qa_mode=='knowledge' and len(ids)==1 and OVERVIEW.search(data.content) and not version_labels(data.content)
     scopes=[s for s in data.scopes if can_search or s=='selected']
     versions=allowed_versions(db,user,scopes,data.version_ids,base_ids)
-    rows=[];vectors={}
+    rows=[];vectors={};primary=[]
     for doc,v,scope in versions.values():
+        indexed=[]
         if scope=='formal':
             build=db.get(IndexBuild,doc.current_index_id)
             if not build or build.status!='ready' or build.version_id!=v.id: continue
-            for c in db.scalars(select(Chunk).where(Chunk.build_id==build.id)).all():
-                rows.append({'citation_id':c.id,'document_id':doc.id,'document_version_id':v.id,'title':doc.title,'filename':v.filename,'version':v.label,'locator':c.locator,'excerpt':c.text,'scope':scope,'status':v.status,'formal':True,'current':True,'knowledge_base_id':doc.base_id})
+            for c in db.scalars(select(Chunk).where(Chunk.build_id==build.id,Chunk.version_id==v.id).order_by(Chunk.ordinal)):
+                indexed.append({'citation_id':c.id,'document_id':doc.id,'document_version_id':v.id,'title':doc.title,'filename':v.filename,'version':v.label,'locator':c.locator,'excerpt':c.text,'scope':scope,'status':v.status,'formal':True,'current':True,'knowledge_base_id':doc.base_id})
                 if c.embedding is not None: vectors[c.id]=(build.model_config_id,c.embedding)
-        else: rows.extend(version_chunks(db,doc,v,scope))
+        else:
+            indexed=version_chunks(db,doc,v,scope)
+        if (numbered_overview and doc.kind=='business' and v.status=='published' and v.publish_status=='published'
+                and doc.current_version_id==v.id and ids<=numbers(doc.title+' '+v.filename)):
+            primary.extend(business_overview_passages(indexed))
+        rows.extend(indexed)
     if can_search and 'formal' in scopes:
         bases={b.id for b in db.scalars(select(KnowledgeBase)).all() if base_allowed(b,user) and (not base_ids or b.id in base_ids)}
         for item in db.scalars(select(KnowledgeItem).where(KnowledgeItem.base_id.in_(bases),KnowledgeItem.deprecated.is_(False),active_filter('knowledge_item',KnowledgeItem.id))).all():
@@ -270,23 +313,26 @@ def collect(db,user,data,history,base_ids=None,can_search=True,can_read=True,inc
             if not doc or is_deleted(db,'document',doc.id) or source.status!='published' or doc.current_version_id!=source.id: continue
             rows.append({'citation_id':revision.id,'document_id':doc.id,'document_version_id':source.id,'title':item.name,'filename':source.filename,
                          'version':source.label,'locator':revision.locator,'excerpt':revision.content,'scope':'formal','status':source.status,'formal':True,'current':True})
-    rows=number_candidates(rows,numbers(query))
+    rows=number_candidates(rows,ids)
+    primary_versions={r['document_version_id'] for r in primary}
+    candidates=len(rows)
+    rows=[r for r in rows if r['document_version_id'] not in primary_versions]
     ranked=rank(rows,query,60)
-    if not numbers(query) and re.search(r'总结|概述|大致|解释|介绍|梳理|全文|附件|文件',data.content):
+    if not ids and re.search(r'总结|概述|大致|解释|介绍|梳理|全文|附件|文件',data.content):
         selected_rows=[r for r in rows if r['scope']=='selected']
         if selected_rows:
             existing={r['citation_id'] for r in ranked}
             ranked.extend({**r,'score':.1} for r in selected_rows if r['citation_id'] not in existing)
             meta['warnings'].append('文件概述使用本次展示的章节片段，不代表已完整审阅全文。')
     config=db.scalar(select(ModelConfig).where(ModelConfig.kind=='embedding',ModelConfig.enabled.is_(True)).order_by(ModelConfig.created_at.desc()))
-    if config and any(model_id==config.id for model_id,_ in vectors.values()):
+    if config and any(vectors.get(row['citation_id'],(None,None))[0]==config.id for row in rows):
         try:
             q=embeddings(config,[query])[0]
             scores={r['citation_id']:r for r in ranked}
             for row in rows:
                 model_id,vector=vectors.get(row['citation_id'],(None,None))
                 if model_id!=config.id or vector is None or len(q)!=len(vector): continue
-                if numbers(query) and not numbers(query)<=numbers(row['title']+' '+row.get('filename','')+' '+row['excerpt']): continue
+                if ids and not ids<=numbers(row['title']+' '+row.get('filename','')+' '+row['excerpt']): continue
                 cosine=sum(a*b for a,b in zip(q,vector))/(math.sqrt(sum(a*a for a in q))*math.sqrt(sum(b*b for b in vector)) or 1)
                 if cosine<settings.qa_semantic_threshold: continue
                 prior=scores.get(row['citation_id'],{**row,'score':0})
@@ -300,34 +346,65 @@ def collect(db,user,data,history,base_ids=None,can_search=True,can_read=True,inc
         meta['retrieval']='关键词检索';meta['warnings'].append('未配置可用的向量模型或缺少兼容的正式索引，当前使用关键词与章节匹配。')
     evidence=[];seen=set();counts=Counter();budget=0
     # Explicit files come first, while still requiring question relevance.
-    ranked=sorted(ranked,key=lambda r:(r['scope']!='selected',-r['score']))
+    ranked=sorted([*primary,*ranked],key=lambda r:(r['scope']!='selected',r.get('role')!='primary_business_body',-r.get('score',0)))
     for row in ranked:
         key=(row['document_version_id'],row['locator'],row['excerpt'])
         if key in seen or counts[row['document_version_id']]>=5: continue
-        if budget+len(row['excerpt'])>settings.qa_context_char_limit: break
+        if budget+len(row['excerpt'])>settings.qa_context_char_limit: continue
         seen.add(key);counts[row['document_version_id']]+=1;budget+=len(row['excerpt']);evidence.append(row)
         if len(evidence)>=14: break
-    if can_search and 'mine' in scopes and (data.qa_mode=='analysis' or numbers(query)):
+    if can_search and 'mine' in scopes and (data.qa_mode=='analysis' or ids):
         evidence.extend(records(db,user,query,include_runs=include_task_records))
         if any(c.get('scope')=='public_ledger' for c in evidence): meta['warnings'].append('公共澄清计划为登记记录，公开可见不代表已经审核发布为正式规则。')
-    meta['candidate_count']=len(rows);meta['evidence_count']=len(evidence)
+    if any(r.get('role')=='primary_business_body' for r in evidence):
+        meta['warnings'].append('本次优先使用按编号命中的正式业务原件正文。')
+    meta['candidate_count']=candidates;meta['evidence_count']=len(evidence)
     meta['document_count']=len({r.get('document_version_id') for r in evidence if r.get('document_version_id')})
     meta['unreviewed_count']=len({r.get('document_version_id') or r.get('record_id') for r in evidence if not r.get('formal')})
     meta['selected_versions']=list(data.version_ids) if 'selected' in scopes else []
-    if numbers(query) and not evidence: meta['notice']='在当前范围中未找到该编号的可靠依据，未使用其他需求编号替代。'
+    if ids and not evidence: meta['notice']='在当前范围中未找到该编号的可靠依据，未使用其他需求编号替代。'
     return evidence,meta
 
 
 def instructions(mode,meta):
+    mode_instruction={
+        'knowledge': ('写成连贯的说明文。首段用一两句直接概括用户问的是什么、主要要解决什么；随后围绕相关主题补充范围、改动、规则或适用限制，有依据才展开。'
+                      '把同一主题的相关信息写成一个完整段落，每个claims条目对应一个主题段落，不按每个台账字段或证据片段拆条。避免逐句重复“资料记载”等套话。'
+                      '例如问某编号需求的“主要内容”，先交代要做的事和目标，再按业务环节讲已知变化；台账分类、负责人和优先级只在有助于回答时提及。'
+                      '提供了 role=primary_business_body 的证据时，优先根据正式业务原件正文说明具体改动、对象和条件。配套软需和登记记录用于补充相关细节或说明差异。'
+                      '如果资料只登记了范围或改造类别，明确哪些具体流程或功能尚无依据，不把分类当作已确定的实现。简单问题简答；用户要求清单或步骤时可使用列表。'),
+        'compare': '按新增、删除、修改分别说明左右版本、规则、业务影响，引用左右原文，不能把文字变化直接认定为已生效业务规则。',
+        'analysis': '区分已证实规则、潜在影响、建议核实。不得把任务登记或候选关联当成正式规则。',
+    }
     return ('\n必须输出JSON对象，格式为 {"claims":[{"kind":"fact|inference|verify","text":"结论", "evidence_ids":["本次citation_id"], "evidence_quotes":[{"citation_id":"本次citation_id","quote":"逐字摘录支持此结论的原文，不少于4字"}]}]}。'
-            '第一条结论直接回答用户的问题，随后补充必要细节和适用限制。合并重复内容；结论正文不写通用标题、检索过程、来源编号或原文摘录。'
+            '首条直接回答问题。合并重复内容；正文不写通用标题、检索过程、来源编号或原文摘录。'
             '每条先输出kind和text，随后输出evidence_ids与evidence_quotes，便于边生成边展示正文。'
-            '每个已记载事实必须为每个引用提供可逐字匹配excerpt的原文，不能仅凭关联词认定。推导用inference，缺少依据或冲突用verify。'
+            '每个已记载事实都要有可逐字匹配excerpt的原文依据；同一来源支持多项细节时可提供多段原文。推导用inference，缺少依据或冲突用verify。'
             '未审核资料仅能描述为该资料记载，不得声称正式生效。资料相互冲突时分别说明。禁止输出citation_id以外的伪造来源。'
-            '现行规则以current为true的正式版本为准；只有未审核资料时明确尚未找到正式依据。历史版本只用于明确的历史比较，不冒充现行规则。'
-            '比较模式按新增、删除、修改分别逐项说明左右版本、规则、业务影响，引用左右原文，不能把文字变化直接认定为已生效业务规则。'
-            '分析模式区分已证实规则、潜在影响、建议核实。不得把任务登记或候选关联当成正式规则。'
+            '现行规则以current为true的正式版本为准；问及正式规则而只有未审核资料时，明确尚未找到正式依据。历史版本只用于明确的历史比较。'
+            + mode_instruction[mode] +
             '\n本次模式：'+MODE_NAMES[mode]+'；检索说明：'+json.dumps(meta,ensure_ascii=False))
+
+
+def knowledge_answer_parts(paragraphs):
+    facts=[unreviewed for kind,unreviewed,_,_ in paragraphs if kind=='fact']
+    unreviewed_only=bool(facts) and all(facts)
+    parts=[]
+    for (kind,unreviewed),section in groupby(paragraphs,key=lambda p:p[:2]):
+        section_parts=[]
+        for refs,items in groupby(section,key=lambda p:p[2]):
+            text='\n\n'.join(item[3] for item in items)
+            section_parts.append(text+('〔来源'+'、'.join(refs)+'〕' if refs else ''))
+        if kind=='fact' and unreviewed and not unreviewed_only:
+            parts.append('**未审核资料或登记记录**')
+        elif kind=='inference':
+            parts.append('**推导，待人工确认**')
+        elif kind=='verify':
+            parts.append('**待核实**')
+        parts.extend(section_parts)
+    if unreviewed_only:
+        parts.append('以上事实涉及未审核资料或登记记录，适用情况以正式发布版本为准。')
+    return parts
 
 
 def validate_answer(raw,evidence,mode):
@@ -344,7 +421,7 @@ def validate_answer(raw,evidence,mode):
         return '本次回答未通过来源格式校验，请重试；文档和业务数据未改变。',[],['模型返回的结论格式无效，未展示未校验正文。']
     by_id={r['citation_id']:r for r in evidence};used=[];groups={'fact':[],'inference':[],'verify':[]};warnings=[]
     quotes_by_id={}
-    answer_parts=[]
+    paragraphs=[]
     for claim in claims[:80]:
         if not isinstance(claim,dict) or not isinstance(claim.get('text'),str) or not claim['text'].strip(): continue
         kind=claim.get('kind','verify');kind=kind if kind in groups else 'verify'
@@ -358,7 +435,7 @@ def validate_answer(raw,evidence,mode):
             if not isinstance(quote,dict): continue
             cid=quote.get('citation_id');snippet=quote.get('quote')
             if isinstance(cid,str) and cid in ids and cid in by_id and isinstance(snippet,str) and len(snippet.strip())>=4 and snippet.strip() in by_id[cid].get('excerpt',''):
-                matched_quotes[cid]=snippet.strip()
+                matched_quotes.setdefault(cid,{})[snippet.strip()]=None
         text=claim['text'].strip()
         # Raw internal IDs never become document prose or fabricated inline links.
         text=re.sub(r'\[citation_id\s*:[^\]]*\]','',text)
@@ -367,20 +444,23 @@ def validate_answer(raw,evidence,mode):
             warnings.append('部分结论缺少有效来源，已移除。');continue
         if kind=='fact' and any(cid not in matched_quotes for cid in ids):
             warnings.append('部分事实未提供可匹配的原文依据，已移除。');continue
-        if kind=='fact' and any(not by_id[i].get('formal') for i in ids):
-            text='【未审核资料／登记记录】'+text
-        if kind=='inference': text='【推导，待人工确认】'+text
+        unreviewed=kind=='fact' and any(not by_id[i].get('formal') for i in ids)
         refs=[]
         for cid in ids:
             if cid not in by_id: continue
             if cid not in used: used.append(cid)
             refs.append(str(used.index(cid)+1))
             if cid in matched_quotes:
-                quotes_by_id.setdefault(cid,{}).setdefault(matched_quotes[cid],None)
-        line=text+('〔来源'+ '、'.join(refs)+'〕' if refs else '')
-        if mode=='knowledge': answer_parts.append(line)
-        else: groups[kind].append(line)
-    if mode!='knowledge':
+                quotes_by_id.setdefault(cid,{}).update(matched_quotes[cid])
+        if mode=='knowledge':
+            paragraphs.append((kind,unreviewed,tuple(sorted(refs,key=int)),text))
+        else:
+            if unreviewed: text='【未审核资料／登记记录】'+text
+            if kind=='inference': text='【推导，待人工确认】'+text
+            groups[kind].append(text+('〔来源'+'、'.join(refs)+'〕' if refs else ''))
+    if mode=='knowledge':
+        answer_parts=knowledge_answer_parts(paragraphs)
+    else:
         labels={'fact':'资料记载','inference':'潜在影响与推导','verify':'建议核实'}
         answer_parts=['### '+labels[k]+'\n\n'+'\n'.join('- '+t for t in lines) for k,lines in groups.items() if lines]
     result='\n\n'.join(answer_parts)

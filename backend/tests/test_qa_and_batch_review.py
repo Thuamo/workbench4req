@@ -3,7 +3,7 @@ from unittest.mock import patch
 from sqlalchemy import select,func
 from app.db import SessionLocal
 from app.models import (Document,DocumentVersion,Requirement,ReviewRequest,ReviewTask,Notification,
-                        Audit,AgentRun,KnowledgeBase,DeletedRecord)
+                        Audit,AgentRun,KnowledgeBase,DeletedRecord,IndexBuild,Chunk)
 from app.schemas import ChatInput
 from app.services.qa import collect,validate_answer,text_index
 from app.security import digest
@@ -67,6 +67,40 @@ def test_qa_formal_gate_current_and_retired_source_exclusion(setup):
     assert collect_for(setup,content='评级推翻规则',scopes=['formal'])[0]==[]
 
 
+def test_numbered_overview_uses_authorized_formal_business_body_before_cover_and_drafts(setup):
+    business=source(setup,who='other');hidden=source(setup,who='other')
+    draft=source(setup,text='编辑稿封面字段供参考。')
+    passages=[('正文 / 表1/R1C1','文 档 编 号'),('正文 / 表1/R1C2','封面编号字段'),('正文 / 表1/R1C3','需 求 部 门'),
+              ('正文 / 表1/R2C1','作 者'),('正文 / 表1/R3C1','审 核 人'),('正文 / 表1/R4C1','最后修改日期'),
+              ('一、业务背景 / 段落2','客户希望在异地网点完成复核。'),
+              ('需求描述 / 段落3','复核时，系统将受理信息发送给集中作业平台。'),
+              ('需求描述 / 段落4','发现地址变更时，自动生成待确认清单。')]
+    with SessionLocal() as db:
+        private=KnowledgeBase(name='内部资料',public=False,member_ids=[setup[0]['other'][1]])
+        db.add(private);db.flush()
+        for entry,pieces in ((business,passages),(hidden,[('需求描述 / 段落1','无权访问的正文')])):
+            doc=db.get(Document,entry['document_id']);v=db.get(DocumentVersion,entry['id'])
+            doc.kind='business'
+            if entry==hidden: doc.base_id=private.id
+            v.status=v.publish_status='published';v.index_status='ready'
+            build=IndexBuild(version_id=v.id,status='ready',chunks=len(pieces))
+            db.add(build);db.flush()
+            doc.current_version_id=v.id;doc.current_index_id=build.id
+            db.add_all(Chunk(build_id=build.id,version_id=v.id,ordinal=i,locator=locator,text=text)
+                       for i,(locator,text) in enumerate(pieces))
+        db.commit()
+
+    evidence,_=collect_for(setup,content='50059需求主要内容是什么',scopes=['formal','mine'])
+    first=evidence[0]
+    assert first['document_version_id']==business['id'] and first['formal'] and first['role']=='primary_business_body'
+    assert all(text in first['excerpt'] for _,text in passages[-3:])
+    assert '封面编号字段' not in first['excerpt']
+    assert hidden['id'] not in json.dumps(evidence)
+    assert any(row['document_version_id']==draft['id'] for row in evidence[1:])
+    scoped,_=collect_for(setup,content='50059需求主要内容是什么',scopes=['mine'])
+    assert {row['document_version_id'] for row in scoped}=={draft['id']}
+
+
 def test_compare_locks_versions_across_assets_and_ambiguity_never_falls_back(setup):
     left=source(setup,'51380',label='V2',text='评级为空时允许提交。')
     right=source(setup,'51380',label='V3',text='评级为空时阻断提交。')
@@ -113,6 +147,29 @@ def test_citation_membership_filter_status_labels_and_untrusted_output():
     assert validate_answer('Internal Server Error',rows,'knowledge')[1]==[]
     wrong_quote=json.dumps({'claims':[{'kind':'fact','text':'伪造原文','evidence_ids':['a'],'evidence_quotes':[{'citation_id':'a','quote':'从未出现的规则'}]}]})
     assert '伪造原文' not in validate_answer(wrong_quote,rows,'knowledge')[0]
+
+
+def test_knowledge_answer_groups_prose_and_keeps_formal_and_draft_sources_distinct():
+    rows=[{'citation_id':'formal','formal':True,'excerpt':'主合同需要留存。适用贷款业务。'},
+          {'citation_id':'ledger','formal':False,'excerpt':'拟覆盖抵押品。改造涉及页面与接口。'}]
+    def fact(text,cid,*quotes):
+        return {'kind':'fact','text':text,'evidence_ids':[cid],
+                'evidence_quotes':[{'citation_id':cid,'quote':quote} for quote in quotes]}
+
+    raw=json.dumps({'claims':[
+        fact('现行要求是留存主合同，适用于贷款业务。','formal','主合同需要留存','适用贷款业务'),
+        fact('登记范围拟覆盖抵押品。','ledger','拟覆盖抵押品'),
+        fact('改造涉及页面和接口。','ledger','改造涉及页面与接口'),
+        {'kind':'verify','text':'具体接口规则仍需确认。','evidence_ids':[]},
+    ]})
+    answer,citations,warnings=validate_answer(raw,rows,'knowledge')
+    assert answer.startswith('现行要求是留存主合同，适用于贷款业务。〔来源1〕\n\n**未审核资料或登记记录**')
+    assert '登记范围拟覆盖抵押品。\n\n改造涉及页面和接口。〔来源2〕' in answer
+    assert answer.count('〔来源2〕')==answer.count('未审核资料')==1
+    assert answer.endswith('**待核实**\n\n具体接口规则仍需确认。')
+    assert citations[0]['quotes']==['主合同需要留存','适用贷款业务']
+    assert citations[1]['quotes']==['拟覆盖抵押品','改造涉及页面与接口']
+    assert not warnings
 
 
 def test_semantic_retrieval_is_acl_filtered_and_degrades_without_losing_lexical_hits(setup):

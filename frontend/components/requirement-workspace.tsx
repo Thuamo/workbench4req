@@ -6,11 +6,10 @@ import {api,date,states} from '../lib/api';
 import {versionStage} from '../lib/journey';
 import type {User,Requirement,Document,Version,ProcessingTask,Question,Review,Base} from '../lib/types';
 import type {PageKey} from './workbench';
-import {Modal,FormModal,SearchSelect,Loading,Empty,Badge,useAction} from './ui';
+import {Modal,FormModal,SearchSelect,Loading,Empty,useAction} from './ui';
 import {DocumentPanel} from './knowledge';
 import {ReviewSubmitModal} from './review-submit-modal';
 import {RequirementFollowUp} from './requirement-follow-up';
-import {canReviewCandidates,candidateItems} from './task-candidates';
 import {packStageLabels,RequirementTaskActions,RequirementTaskRows,type Initialization,type PackStage} from './requirement-initialization';
 import {DeleteRecordButton} from './delete-record-button';
 
@@ -18,7 +17,6 @@ type PackIdentity = {id:string; number:string; name:string};
 type Pack = PackIdentity & {
  stages:Record<PackStage,{documents:Document[];runs:ProcessingTask[]}>;
  questions:Question[];
- children:Requirement[];
  reviews:Review[];
  review_versions:Version[];
  publish_jobs:{id:string;kind:string;status:string;version_id:string}[];
@@ -39,6 +37,7 @@ const stages: {key:PackStage;label:string;items:{key:'tasks'|'documents'|'analys
 const oldTabs: Record<string,string> = {
  overview:'clarification-analysis',tasks:'clarification-tasks',documents:'clarification-documents',
  materials:'clarification-documents',analysis:'clarification-analysis',history:'specification-history',
+ 'clarification-capabilities':'clarification-analysis',
 };
 export function RequirementEditor({requirement, close, done}: {
  requirement: Requirement; close: () => void; done?: (requirement: Requirement) => void;
@@ -78,10 +77,11 @@ export function RequirementEditor({requirement, close, done}: {
  </Modal>;
 }
 
-export function RequirementWorkspace({user,id,navigate,activeTab,activePackId,onTabChange:setTab,openTaskResult}: {
+export function RequirementWorkspace({user,id,navigate,activeTab,activePackId,focusRunId,onTabChange:setTab,openTaskResult,openRequirementAnalysis}: {
  user:User; id:string; navigate:(page:PageKey,id?:string,replace?:boolean)=>void;
- activeTab?:string; activePackId?:string; onTabChange:(tab:string,packId?:string)=>void;
+ activeTab?:string; activePackId?:string; focusRunId?:string; onTabChange:(tab:string,packId?:string)=>void;
  openTaskResult:(id:string,tab?:string)=>void;
+ openRequirementAnalysis:(id:string,packId:string,focusRunId:string,capabilities?:boolean)=>void;
 }) {
  const {perform}=useAction();
  const [editing,setEditing]=useState(false);
@@ -101,16 +101,16 @@ export function RequirementWorkspace({user,id,navigate,activeTab,activePackId,on
  const requirement=data.requirement;
  const readOnly=user.role==='development_member'||requirement.can_edit===false;
  const requested=oldTabs[activeTab||'']||activeTab||'clarification-documents';
+ const followUpTab=activeTab==='clarification-capabilities'?'structure':'questions';
  const stage=stages.find(s=>requested.startsWith(s.key+'-'))||stages[0];
  const item=stage.items.find(item=>requested===stage.key+'-'+item.key
   &&(user.role!=='development_member'||item.key!=='history'))||stage.items[0];
  const tab=stage.key+'-'+item.key;
  const pack=data.packs.find(p=>p.id===activePackId)||data.packs[0];
  const content=pack?.stages[stage.key];
+ const reviewedVersions=item.key==='history'?new Map(content?.documents.flatMap(doc=>doc.versions.map(version=>[version.id,version] as const))):undefined;
  const packLabel=pack?requirement.number+' / '+pack.number+' · '+pack.name:'';
  const scope=packLabel+' / '+stage.label;
- const detailRun=pack?.stages.clarification.runs.find(run=>canReviewCandidates(run)&&candidateItems(run,'requirements')
-  .some((_,index)=>!((run.result.saved_requirement_indices||[]) as number[]).includes(index)));
 
  return <>
   <div className="page-heading workspace-heading">
@@ -166,7 +166,11 @@ export function RequirementWorkspace({user,id,navigate,activeTab,activePackId,on
     </div>
     <div className="toolbar"><h2>{item.label}</h2></div>
     {item.key==='tasks'&&<>
-     <RequirementTaskRows runs={content.runs} navigate={navigate} openResult={readOnly?undefined:openTaskResult} readOnly={readOnly}/>
+     <RequirementTaskRows runs={content.runs} navigate={navigate} readOnly={readOnly} openResult={run=>{
+      if(run.capability_analysis)openRequirementAnalysis(id,pack.id,run.id,true);
+      else if(run.workflow==='clarification')openRequirementAnalysis(id,pack.id,run.id);
+      else openTaskResult(run.id);
+     }}/>
      {stage.key==='consolidation'&&pack.publish_jobs.map(job=><div className="version-row" key={job.id}>
       <div><strong>{job.kind==='publish'?'正式发布与索引':'重建索引'}</strong><small className="block muted">{states[job.status]||job.status}</small></div>
       {content.documents.flatMap(doc=>doc.versions).some(v=>v.id===job.version_id)&&
@@ -194,20 +198,18 @@ export function RequirementWorkspace({user,id,navigate,activeTab,activePackId,on
      {!content.documents.length&&<Empty text="本阶段暂无关联文档"
       detail={readOnly?'关联后的文档会显示在这里。':'可在「发起任务」中选用已有文件或上传新文件。'}/>}
     </>}
-    {item.key==='analysis'&&<>
-     <RequirementFollowUp key={pack.id} id={id} packId={pack.id} questions={pack.questions} readOnly={readOnly}
-      viewTasks={()=>setTab('clarification-tasks',pack.id)} openRequirement={otherId=>navigate('requirement',otherId)}/>
-     <div className="panel-heading"><h3>结构化明细（{pack.children.length}）</h3>
-      {!readOnly&&detailRun&&<button className="secondary" onClick={()=>openTaskResult(detailRun.id,'requirements')}>查看待确认明细</button>}
-     </div>
-     {pack.children.map(child=><button className="workspace-row" key={child.id} onClick={()=>navigate('requirement',child.id)}>
-      <strong>{child.number} · {child.title}</strong><span>{child.description}</span><Badge state={child.state}/>
-     </button>)}
-    </>}
+    {item.key==='analysis'&&<RequirementFollowUp key={`${pack.id}:${followUpTab}:${focusRunId||''}`} id={id} packId={pack.id}
+     initialTab={followUpTab} focusRunId={focusRunId} questions={pack.questions} readOnly={readOnly}
+     viewTasks={()=>setTab('clarification-tasks',pack.id)} openRequirement={otherId=>navigate('requirement',otherId)}
+     openVersion={(documentId,versionId)=>setDocument({id:documentId,versionId})}/>}
     {item.key==='history'&&<>
-     {pack.reviews.map(review=><button className="workspace-row" key={review.id} onClick={()=>navigate('reviews',review.id)}>
-      <strong>{states[review.status]||review.status}</strong><span>{review.note||'查看审核意见与会签进度'}</span><small>{date(review.created_at)}</small>
-     </button>)}
+     {pack.reviews.map(review=>{
+      const version=reviewedVersions?.get(review.version_id);
+      return <button className="workspace-row" key={review.id} onClick={()=>navigate('reviews',review.id)}>
+       <div><strong>{version&&`${version.filename} · ${version.label} · `}{states[review.status]||review.status}</strong></div>
+       <span>{review.note||'查看审核意见与会签进度'}</span><small>{date(review.created_at)}</small>
+      </button>;
+     })}
      {!pack.reviews.length&&<Empty text="本包暂无会签记录"/>}
     </>}
    </section>

@@ -16,6 +16,9 @@ def submit_review(db: Session, user: User, version_id: str, reviewer_ids: list[s
     if version.creator_id!=user.id and user.role!='super_admin':
         raise HTTPException(403,'只有该修订创建人可以提交')
     doc=db.get(Document,version.document_id)
+    if version.provenance.get('capability_map_update'):
+        from .capability_map import validate_map_publication
+        validate_map_publication(db,doc,version)
     if doc.kind=='specification' and doc.requirement_id:
         from ..models import RequirementPackSpecification
         from .requirement_packs import lock_active_run_pack

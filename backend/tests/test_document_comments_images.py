@@ -3,6 +3,7 @@ import io
 import pymupdf
 from docx import Document as Word
 
+from conftest import ready_source
 from test_editing_workflow import fixture_run
 
 
@@ -72,14 +73,52 @@ def test_specification_comments_and_images_follow_version_access(setup):
 
     submit = member.post(version_path + '/submit', json={'reviewer_ids': [reviewer_id, clients['review_b'][1]]})
     assert submit.status_code == 200, submit.text
-    review_note = reviewer.post(comments, json={'content': '流程图可供核对', 'quote': '审批流程'})
+    review_note = reviewer.post(comments, json={**note, 'content': '流程图可供核对'})
     assert review_note.status_code == 200, review_note.text
+    note_id = review_note.json()['id']
+    editor_comments = member.get(path + '/comments').json()
+    assert any(item['id'] == note_id and item['anchor'] == anchor and item['version_label'] == 'V1.0' for item in editor_comments)
+
+    revised = member.put(path, json={**fields, 'expected_revision': saved.json()['revision'], 'label': 'V3.0', 'content_json': body})
+    assert revised.status_code == 200, revised.text
+    child = member.post(path + '/confirm', json={'expected_revision': revised.json()['revision']})
+    assert child.status_code == 200, child.text
+    assert child.json()['parent_id'] == version['id']
+    assert any(item['id'] == note_id for item in member.get(path + '/comments').json())
+    assert member.delete(path + '/comments/' + note_id).status_code == 403
     assert reviewer.get(asset_path).content == image.tobytes('png')
     assert reviewer.get(unused['src'].removeprefix('/api')).status_code == 404
     assert outsider.get(asset_path).status_code == 404
     assert outsider.get(comments).status_code == 404
     assert len(member.get(comments).json()) == 2
-    assert member.delete(comments + '/' + review_note.json()['id']).status_code == 403
-    assert reviewer.delete(comments + '/' + review_note.json()['id']).status_code == 200
+    assert member.delete(comments + '/' + note_id).status_code == 403
+    assert reviewer.delete(comments + '/' + note_id).status_code == 200
+    assert all(item['id'] != note_id for item in member.get(path + '/comments').json())
     unchanged = member.get(f"/documents/{version['document_id']}/versions/{version['id']}").json()
     assert unchanged['content_hash'] == version['content_hash']
+
+
+def test_review_comments_follow_linked_reference_drafts_for_owner(setup):
+    clients, _ = setup
+    member = clients['member'][0]
+    reviewer, reviewer_id = clients['review_a']
+    other_reviewer = clients['review_b'][0]
+    version_id = ready_source(setup)
+    path = f'/versions/{version_id}'
+    note = {'quote': '业务证据', 'content': '补充证据来源', 'anchor': {'offset': 2, 'before': '测试', 'after': ''}}
+    submitted = member.post(path + '/submit', json={'reviewer_ids': [reviewer_id]})
+    assert submitted.status_code == 200, submitted.text
+    added = reviewer.post(path + '/comments', json=note)
+    assert added.status_code == 200, added.text
+    assert other_reviewer.post(path + '/comments', json=note).status_code == 404
+    review = reviewer.get(f"/reviews/{submitted.json()['id']}").json()
+    assert review['version']['content'] == '测试业务证据'
+    draft = member.post(f"/documents/{review['document']['id']}/restore-draft", json={
+        'source_version_id': version_id, 'label': 'V2.0',
+    })
+    assert draft.status_code == 200, draft.text
+    draft_comments = f"/versions/{draft.json()['id']}/comments"
+    assert member.get(draft_comments).json() == []
+    inherited = member.get(draft_comments, params={'follow_history': True}).json()
+    assert [(item['id'], item['quote'], item['version_label']) for item in inherited] == [(added.json()['id'], '业务证据', 'V1.0')]
+    assert reviewer.get(draft_comments, params={'follow_history': True}).status_code == 404

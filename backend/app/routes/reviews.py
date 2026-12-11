@@ -6,6 +6,7 @@ from ..models import ReviewTask, ReviewRequest, DocumentVersion, Document, User,
 from ..security import current_user, reviewer
 from ..schemas import Decision, BatchDecision
 from ..serialize import record
+from ..services.document_requirements import requirement_numbers_by_version
 from ..services.review import decide, batch_decide
 
 router=APIRouter(tags=['审核'])
@@ -40,6 +41,9 @@ def reviews(scope: str | None=None,user: User=Depends(current_user),db: Session=
         version=db.get(DocumentVersion,req.version_id)
         doc=db.get(Document,version.document_id)
         rows.append({**record(req),'document':record(doc),'version':record(version,('content','blocks')),'tasks':[{**record(t),'reviewer_name':db.get(User,t.reviewer_id).display_name} for t in tasks]})
+    numbers = requirement_numbers_by_version(db, user, {row['version_id'] for row in rows}, for_review=True)
+    for row in rows:
+        row['document']['requirement_numbers'] = sorted(numbers[row['version_id']])
     return rows
 
 

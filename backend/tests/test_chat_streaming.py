@@ -57,8 +57,16 @@ def client_factory(gate,mode):
         async def __aenter__(self):return self
         async def __aexit__(self,*args):pass
         def stream(self,*args,**kwargs):
-            evidence=json.loads(kwargs['json']['messages'][0]['content'].split('本次证据：',1)[1]);first=evidence[0]
-            raw=json.dumps({'claims':[{'kind':'fact','text':'边生成边输出的答案','evidence_ids':[first['citation_id']],'evidence_quotes':[{'citation_id':first['citation_id'],'quote':first['excerpt']}]},{'kind':'fact','text':'应被最终校验移除的内容','evidence_ids':['forged-id']}]},ensure_ascii=False)
+            prompt=kwargs['json']['messages'][0]['content']
+            assert '写成连贯的说明文' in prompt
+            evidence=json.loads(prompt.split('本次证据：',1)[1]);first=evidence[0]
+            citing={'kind':'fact','evidence_ids':[first['citation_id']],
+                    'evidence_quotes':[{'citation_id':first['citation_id'],'quote':first['excerpt']}]}
+            raw=json.dumps({'claims':[
+                {**citing,'text':'边生成边输出的答案。'},
+                {**citing,'text':'评级为空时，会阻断提交并保留原评级。'},
+                {'kind':'fact','text':'应被最终校验移除的内容','evidence_ids':['forged-id']},
+            ]},ensure_ascii=False)
             return Response(raw,gate,mode)
     return Client
 
@@ -83,12 +91,13 @@ def test_real_sse_iterator_yields_before_model_completion_and_final_replaces_pre
             assert event(await anext(stream))['type']=='retrieval'
             assert event(await anext(stream))['type']=='sources'
             first=event(await asyncio.wait_for(anext(stream),timeout=2))
-            assert first['type']=='token' and first['provisional'] and '边生成' in first['content']
+            assert first['type']=='token' and first['provisional'] and first['content']=='边生成'
             assert not gate.is_set()  # The rest of the model response is still blocked.
             gate.set();events=[event(frame) async for frame in stream]
         final=next(e for e in events if e['type']=='answer')
         assert final['provisional'] is False
-        assert final['content']=='【未审核资料／登记记录】边生成边输出的答案〔来源1〕'
+        assert final['content'].startswith('边生成边输出的答案。\n\n评级为空时，会阻断提交并保留原评级。〔来源1〕')
+        assert final['content'].count('〔来源1〕')==1 and final['content'].count('未审核资料')==1
         assert '应被最终校验移除' not in final['content'] and 'forged-id' not in final['content']
         sources=next(e for e in events if e['type']=='sources' and not e['candidate'])
         assert sources['citations'][0]['quotes']==['评级为空时阻断提交，并保留原评级。']
@@ -113,7 +122,7 @@ def test_stopping_stream_retains_fragment_without_claiming_verified_sources(setu
             await stream.aclose()
     asyncio.run(run())
     saved=setup[0]['member'][0].get('/conversations/'+cid+'/messages').json()[-1]
-    assert saved['generation_status']=='stopped' and saved['content']=='- 边生成'
+    assert saved['generation_status']=='stopped' and saved['content']=='边生成'
     assert saved['retrieval']['validation']=='incomplete' and saved['citations']==[]
     assert saved['candidate_citations']
 

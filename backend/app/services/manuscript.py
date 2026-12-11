@@ -1,9 +1,23 @@
 """Document formatting without exposing internal source IDs or repeating chapter wrappers."""
 import copy,json,re
 
+from ..models import Requirement
+
 CITATION=re.compile(r'[\[【]\s*citation[_ -]?ids?\s*[:：][^\]】\r\n]*[\]】]',re.I)
 HEADING=re.compile(r'^\s*(#{1,6})\s+(.+?)\s*#*\s*$')
 NUMBER=re.compile(r'^(\d+(?:\.\d+)*)(?:[.、．])?\s*(?=[^\d.])')
+
+
+def default_specification_title(requirement: Requirement | None) -> str:
+    suffix='软件需求说明书'
+    if not requirement:
+        return suffix
+    number=requirement.number.strip()
+    name=requirement.title.strip()
+    # The generated Markdown filename is limited to 300 characters including .md.
+    name_limit=300-len(number)-len(suffix)-len('__.md')
+    return f'{number}_{name[:name_limit].rstrip()}_{suffix}'
+
 
 def strip_citation_ids(text):
     return CITATION.sub('',text)

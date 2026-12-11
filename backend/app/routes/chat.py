@@ -170,7 +170,7 @@ def send(conversation_id: str,data: ChatInput,request: Request,user: User=Depend
 
     async def stream():
         parts=[];answer='';used=[];preview='';size=0;finished=False
-        extractor=ClaimTextStream() if evidence else None
+        extractor=ClaimTextStream(list_items=data.qa_mode!='knowledge') if evidence else None
         meta['validation']='pending' if evidence else 'not_required'
         meta['reply_id']=reply_id
         status='completed'

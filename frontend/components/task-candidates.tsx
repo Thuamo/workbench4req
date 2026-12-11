@@ -38,8 +38,8 @@ function pretty(value:Json):string{
  return String(value);
 }
 
-export function TaskCandidates({run,requirementId,initialTab}:{run:Run;requirementId?:string|null;initialTab?:CandidateTab}){
- const tabs=candidateTabs.filter(tab=>candidateItems(run,tab).length);
+export function TaskCandidates({run,requirementId,initialTab,includeQuestions=true,includeRequirements=true}:{run:Run;requirementId?:string|null;initialTab?:CandidateTab;includeQuestions?:boolean;includeRequirements?:boolean}){
+ const tabs=candidateTabs.filter(tab=>(includeQuestions||tab!=='questions')&&(includeRequirements||tab!=='requirements')&&candidateItems(run,tab).length);
  const preferred=initialTab||(run.workflow==='clarification'?'questions':run.workflow==='impact'?'relations':'requirements');
  const [active,setActive]=useState<CandidateTab>(preferred);
  const current=tabs.includes(active)?active:tabs[0];

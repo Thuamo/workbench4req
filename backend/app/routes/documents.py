@@ -1,5 +1,6 @@
 import difflib
 from pathlib import Path
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, Form, UploadFile, File, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from sqlalchemy import select
@@ -14,6 +15,7 @@ from ..services.source_preview import source_preview
 from ..services.review import submit_review, batch_submit
 from ..services.export import export_docx
 from ..services.document_images import version_images
+from ..services.document_requirements import requirement_numbers_by_version
 from ..services.richtext import image_ids
 from ..config import settings
 
@@ -56,6 +58,9 @@ def documents(base_id: str | None=None,user: User=Depends(current_user),db: Sess
         versions=[v for v in db.scalars(select(DocumentVersion).where(DocumentVersion.document_id==doc.id).order_by(DocumentVersion.created_at.desc())).all() if can_version(db,v,user)]
         if versions:
             result.append({**record(doc),**document_location(db,doc),'versions':[record(v,('content','blocks')) for v in versions]})
+    numbers = requirement_numbers_by_version(db, user, {v['id'] for doc in result for v in doc['versions']})
+    for doc in result:
+        doc['requirement_numbers'] = sorted({number for v in doc['versions'] for number in numbers[v['id']]})
     return result
 
 
@@ -293,7 +298,11 @@ def export(version_id: str,user: User=Depends(current_user),db: Session=Depends(
     data=export_docx(doc,version,version_images(db,version))
     audit(db,user,'version.export',version.id,hash=digest(data))
     db.commit()
-    return Response(data,media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',headers={'Content-Disposition':f'attachment; filename="specification-{version.id}.docx"'})
+    disposition=f'attachment; filename="specification-{version.id}.docx"'
+    if doc.kind=='specification':
+        filename=version.filename.rsplit('.',1)[0]+'.docx'
+        disposition+=f"; filename*=UTF-8''{quote(filename,safe='')}"
+    return Response(data,media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',headers={'Content-Disposition':disposition})
 
 @router.post('/versions/{version_id}/export-preview')
 def preview_export(version_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):

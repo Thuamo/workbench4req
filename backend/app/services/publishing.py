@@ -71,6 +71,9 @@ def build_and_publish(db: Session,version_id: str,reindex: bool=False):
         write_lock(db)
         doc=db.scalar(select(Document).where(Document.id==version.document_id).with_for_update())
         db.refresh(version)
+        if not reindex and version.provenance.get('capability_map_update'):
+            from .capability_map import validate_map_publication
+            validate_map_publication(db,doc,version)
         # A slower job for an older approved revision cannot supersede a newer publication.
         current=db.get(DocumentVersion,doc.current_version_id) if doc.current_version_id else None
         if current and current.id!=version.id and current.created_at>version.created_at:

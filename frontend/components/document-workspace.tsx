@@ -12,7 +12,7 @@ import {Loading,SearchSelect,Modal,useAction} from './ui';
 import {useNavigationGuard} from './navigation-guard';
 import {RichTextEditor,type HeadingEntry} from './rich-text-editor';
 import {WorkspaceComments} from './workspace-comments';
-import {useDocumentComments} from './document-comments';
+import {useCommentHighlights,useDocumentComments} from './document-comments';
 import {selectedCommentTarget,type CommentTarget} from '../lib/comment-anchor';
 import type {SpecificationImage} from '../lib/document-image';
 
@@ -35,6 +35,7 @@ function WorkspaceEditor({initial,user,navigate,entryRun}:{initial:Workspace;use
  const manuscript=useRef<HTMLElement>(null);
  const commentsEndpoint=path+'/comments';
  const comments=useDocumentComments(commentsEndpoint);
+ useCommentHighlights(manuscript,comments.data,'.tiptap');
  const [commentsOverride,setCommentsOverride]=useState<boolean|null>(null);
  const commentsVisible=commentsOverride??Boolean(comments.data?.length);
  const [imageUploading,setImageUploading]=useState(false);

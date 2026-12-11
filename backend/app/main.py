@@ -5,10 +5,10 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from .db_errors import sqlite_busy
 from .config import settings
 from .services.ai import ModelServiceError
-from .routes import auth, documents, knowledge, reviews, business, workflows, chat, admin, deletion, document_workspaces,processing_tasks,ledger_fill
+from .routes import auth, documents, knowledge, reviews, business, workflows, chat, admin, deletion, document_workspaces,processing_tasks,ledger_fill,capabilities
 
 app=FastAPI(title='需求智能工作台',version='1.0.0',description='真实数据库、版本化知识、多人会签与 Agent 工作流')
-for module in [auth,documents,knowledge,reviews,business,workflows,chat,admin,deletion,document_workspaces,processing_tasks,ledger_fill]:
+for module in [auth,documents,knowledge,reviews,business,workflows,chat,admin,deletion,document_workspaces,processing_tasks,ledger_fill,capabilities]:
     app.include_router(module.router)
 
 

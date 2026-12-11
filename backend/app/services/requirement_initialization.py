@@ -180,7 +180,8 @@ def extra_skills(rows):
 
 def initialize(db, user, requirement_id, options, *, commit=True):
     return launch(db, user, requirement_id,
-                  LaunchInput(**options.model_dump(), basic_tasks=list(INITIALIZATION_TASKS)), commit=commit)
+                  LaunchInput(**options.model_dump(), basic_tasks=list(INITIALIZATION_TASKS)),
+                  commit=commit, initialize_missing=True)
 
 
 def launch_pack_tasks(db, user, requirement_id, pack_id, data: PackLaunchInput):
@@ -208,7 +209,7 @@ def launch_pack_tasks(db, user, requirement_id, pack_id, data: PackLaunchInput):
     return {'task_ids': task_ids}
 
 
-def launch(db, user, requirement_id, options: LaunchInput, *, commit=True):
+def launch(db, user, requirement_id, options: LaunchInput, *, commit=True, initialize_missing=False):
     if commit:
         write_lock(db)
     requirement = owned(db.scalar(select(Requirement).where(Requirement.id == requirement_id).with_for_update()), user)
@@ -229,33 +230,36 @@ def launch(db, user, requirement_id, options: LaunchInput, *, commit=True):
         raise HTTPException(422, '任务选择不能重复')
 
     existing = {}
-    runs = db.execute(select(AgentRun, SkillVersion).join(SkillVersion, AgentRun.skill_version_id == SkillVersion.id)
-                      .outerjoin(ProcessingTaskContext, ProcessingTaskContext.run_id == AgentRun.id)
-                      .where(AgentRun.owner_id == user.id, active_filter('agent_run', AgentRun.id),
-                             or_(ProcessingTaskContext.requirement_id == requirement.id,
-                                 and_(ProcessingTaskContext.run_id.is_(None),
-                                      AgentRun.inputs['requirement_id'].as_string() == requirement.id)))
-                      .order_by(AgentRun.created_at.desc(), AgentRun.id)).all()
     request_id = str(options.request_id) if options.request_id else None
-    for run, version in runs:
-        if run_pack_id(requirement.id, run.inputs) != (pack.id if pack else requirement.id):
-            continue
-        kind = workflow(version.config)
-        if run.inputs.get('_requirement_skill_task'):
-            key = f'skill:{version.skill_id}'
-            if request_id and run.inputs.get('_requirement_launch_id')==request_id and version.skill_id in skill_ids:
-                existing.setdefault(key, run.id)
-        elif kind in basic_tasks:
-            existing.setdefault(kind, run.id)
-    missing = [kind for kind in INITIALIZATION_TASKS if kind in basic_tasks and kind not in existing]
+    if initialize_missing or request_id:
+        runs = (select(AgentRun, SkillVersion).join(SkillVersion, AgentRun.skill_version_id == SkillVersion.id)
+                .outerjoin(ProcessingTaskContext, ProcessingTaskContext.run_id == AgentRun.id)
+                .where(AgentRun.owner_id == user.id, active_filter('agent_run', AgentRun.id),
+                       or_(ProcessingTaskContext.requirement_id == requirement.id,
+                           and_(ProcessingTaskContext.run_id.is_(None),
+                                AgentRun.inputs['requirement_id'].as_string() == requirement.id)))
+                .order_by(AgentRun.created_at.desc(), AgentRun.id))
+        if request_id:
+            runs = runs.where(AgentRun.inputs['_requirement_launch_id'].as_string() == request_id)
+        for run, version in db.execute(runs):
+            if run_pack_id(requirement.id, run.inputs) != (pack.id if pack else requirement.id):
+                continue
+            if run.inputs.get('_requirement_skill_task'):
+                if version.skill_id in skill_ids:
+                    existing.setdefault(f'skill:{version.skill_id}', run.id)
+            else:
+                kind = workflow(version.config) if initialize_missing else run.inputs.get('_initialization_task')
+                if kind in basic_tasks:
+                    existing.setdefault(kind, run.id)
+    requested_basic = [kind for kind in INITIALIZATION_TASKS if kind in basic_tasks and kind not in existing]
     requested_skills = [skill_id for skill_id in options.skill_ids if f'skill:{skill_id}' not in existing]
-    if not missing and not requested_skills:
+    if not requested_basic and not requested_skills:
         return {'task_ids': existing, 'created_count': 0}
 
     system = options.target_system.strip() or target_system(requirement)
     skills = available_skills(db, user)
     configurations = []
-    for kind in missing:
+    for kind in requested_basic:
         label, _ = INITIALIZATION_TASKS[kind]
         matches = basic_skill_options(skills, kind)
         if kind == 'specification' and options.skill_id:
@@ -335,9 +339,13 @@ def launch(db, user, requirement_id, options: LaunchInput, *, commit=True):
             payload['mind_map_requirement_revisions']={} if pack else {requirement.id: requirement.revision}
         if kind=='quality':
             payload['_quality_version_id']=quality_target.id
-        payload.update({'_requirement_skill_task': True, '_requirement_launch_id': request_id} if is_extra else {'_initialization_task': key})
+        payload.update({'_requirement_skill_task': True} if is_extra else {'_initialization_task': key})
+        if request_id:
+            payload['_requirement_launch_id'] = request_id
         if pack:
             payload.update({'_requirement_pack_id':pack.id,'_requirement_stage':options.stage})
+            if kind=='impact':
+                payload['_capability_analysis'] = True
         strategy={'uml': 'selected-versions', 'ppt_report': 'selected-requirements-and-versions', 'mind_map': 'selected-requirements-and-versions'}.get(kind, 'zh-bm25+rrf-vector-v1')
         prepared.append((key, version, payload, strategy))
 
@@ -346,7 +354,7 @@ def launch(db, user, requirement_id, options: LaunchInput, *, commit=True):
     for key, version, inputs, strategy in prepared:
         run = queue_agent_run(db, user, version, inputs, {'model_config_id': model.id, 'model': model.model, 'retrieval_strategy': strategy})
         created[key] = run.id
-    audit(db, user, 'requirement.launch_tasks' if request_id or skill_ids else 'requirement.initialize_tasks',
+    audit(db, user, 'requirement.initialize_tasks' if initialize_missing else 'requirement.launch_tasks',
           requirement.id, task_ids=created, source_version_id=source_ids[0] if source_ids else None, source_version_ids=source_ids,
           pack_id=pack.id if pack else None)
     if commit:
@@ -378,7 +386,7 @@ def initialization_view(db, user, requirement, runs, pack_id=None):
             'baseline_versions': [source_record(doc, version) for doc, version in specs if doc.owner_id==user.id],
             'suggested_source_id': suggested_source(requirement, sources), 'target_system': target_system(requirement),
             'skills': [{'id': s.id, 'name': s.name, 'human_confirmation': v.config.get('human_confirmation', True)}
-                       for s, v in basic_skill_options(skills, 'specification')] if 'specification' in missing else [],
+                       for s, v in basic_skill_options(skills, 'specification')],
             'extra_skills': [{'id': s.id, 'name': s.name, 'description': s.description, 'workflow': workflow(v.config),
                               'human_confirmation': v.config.get('human_confirmation', True)} for s, v in extra_skills(skills)],
             'missing': missing}

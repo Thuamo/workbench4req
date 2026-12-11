@@ -6,6 +6,7 @@ import {api,date} from '../lib/api';
 import type {Base,ProcessingTask} from '../lib/types';
 import type {PageKey} from './workbench';
 import {DeleteRecordButton} from './delete-record-button';
+import {RetryTaskButton} from './retry-task-button';
 import {AssociatePackDocuments} from './pack-document-association';
 import {Modal, SearchBox, SearchSelect, useAction} from './ui';
 import {canReviewCandidates,hasCandidates} from './task-candidates';
@@ -15,7 +16,7 @@ export type Initialization = {sources: Source[]; suggested_source_id: string | n
   quality_versions?: Source[];
   baseline_versions?: Source[];
   consolidation_sources?: Source[];
-  skills: {id: string; name: string; human_confirmation: boolean}[]; missing: string[];
+  skills: {id: string; name: string; human_confirmation: boolean}[];
   extra_skills?: {id: string; name: string; description: string; workflow: string; human_confirmation: boolean}[]};
 const taskLabels: Record<string, string> = {
   clarification: '需求缺口识别',
@@ -82,10 +83,10 @@ function TaskLaunchWizard({id, plan, scope, bases, navigate, close}: {
     skill_id: plan.skills[0]?.id || '', fixed_template: true, quality_version_id: qualityVersions[0]?.id || '',
   });
   const extraSkills = plan.extra_skills || [];
-  const selectedBasic = taskOrder.filter(kind => plan.missing.includes(kind)&&basic.includes(kind));
+  const selectedBasic = taskOrder.filter(kind => basic.includes(kind));
   const selectedExtras = extraSkills.filter(skill => extras.includes(skill.id));
   const count = Number(change) + selectedBasic.length + selectedExtras.length;
-  const allBasic = !!plan.missing.length && selectedBasic.length === plan.missing.length;
+  const allBasic = selectedBasic.length === taskOrder.length;
   const groups=packStages.map(stage=>({stage,basic:taskOrder.filter(kind=>skillStage(kind)===stage),
     extras:extraSkills.filter(skill=>skillStage(skill.workflow)===stage)}));
   const selectedStages=groups.filter(group=>group.basic.some(kind=>selectedBasic.includes(kind))
@@ -173,21 +174,18 @@ function TaskLaunchWizard({id, plan, scope, bases, navigate, close}: {
               <div className="button-group">
                 <button type="button" className="secondary" disabled={sourceIds.length>=MAX_TASK_DOCUMENTS}
                   onClick={()=>setAssociating(associationStage)}>关联 / 上传文件</button>
-                <button type="button" className="text-button" disabled={!plan.missing.length}
-                  onClick={()=>setBasic(allBasic?[]:plan.missing)}>{allBasic?'取消全选基础任务':'一键选择基础任务'}</button>
+                <button type="button" className="text-button"
+                  onClick={()=>setBasic(allBasic?[]:taskOrder)}>{allBasic?'取消全选基础任务':'一键选择基础任务'}</button>
               </div>
             </div>
           </section>
           {groups.map(group=><section className="task-launch-section" key={group.stage} aria-label={packStageLabels[group.stage]}>
             <h3>{packStageLabels[group.stage]}</h3>
-            {group.basic.map(kind => {
-              const exists = !plan.missing.includes(kind);
-              return <label className="checkbox-label task-launch-option" key={kind}>
-                <input type="checkbox" checked={selectedBasic.includes(kind)} disabled={exists}
+            {group.basic.map(kind => <label className="checkbox-label task-launch-option" key={kind}>
+                <input type="checkbox" checked={selectedBasic.includes(kind)}
                   onChange={event => setBasic(current => event.target.checked ? [...current,kind] : current.filter(item => item!==kind))}/>
-                <span>{taskLabels[kind]}</span>{exists && <small className="muted">已创建</small>}
-              </label>;
-            })}
+                <span>{taskLabels[kind]}</span>
+              </label>)}
             {group.stage==='specification'&&scope.canChange&&<label className="checkbox-label task-launch-option">
               <input type="checkbox" checked={change} onChange={event=>setChange(event.target.checked)}/>
               <span>软需变更<small className="block muted">基于本包软需版本和变更依据生成新版草稿</small></span>
@@ -320,22 +318,15 @@ function LinkedTaskDocuments({sources,value,onChange,busy,label,associate,consol
 }
 
 export function RequirementTaskRows({runs, navigate, openResult, readOnly=false}: {
-  runs: ProcessingTask[]; navigate: (page: PageKey, id?: string) => void; openResult?: (id: string) => void; readOnly?: boolean;
+  runs: ProcessingTask[]; navigate: (page: PageKey, id?: string) => void; openResult: (run: ProcessingTask) => void; readOnly?: boolean;
 }) {
-  const {perform} = useAction();
-  const [retrying, setRetrying] = useState<string | null>(null);
   const sorted = [...runs].sort((a, b) => taskRank(a.requirement_skill_task ? '' : a.workflow) - taskRank(b.requirement_skill_task ? '' : b.workflow));
-
-  async function retry(runId: string) {
-    setRetrying(runId);
-    try { await perform(() => api(`/agent-runs/${runId}/retry`, 'POST'), '已安排重试'); }
-    finally { setRetrying(null); }
-  }
 
   return <>{sorted.map(run => {
     const kind = run.workflow;
     const title = (!run.requirement_skill_task && taskLabels[kind]) || run.skill_name || String(run.inputs.task);
-    const resultReady = canReviewCandidates(run) && (hasCandidates(run) || kind === 'quality' && run.status === 'completed');
+    const resultReady = kind === 'clarification' || run.capability_analysis ? run.status === 'completed'
+      : !readOnly && canReviewCandidates(run) && (hasCandidates(run) || kind === 'quality' && run.status === 'completed');
     const detailLabel = readOnly ? '任务详情' : run.status === 'awaiting_confirmation' ? '确认提纲'
       : kind === 'ledger_fill' && run.status === 'completed' && !run.result.saved_ledger_task_id ? '查看台账预览' : '任务详情';
     return <div key={run.id} className="version-row initialization-step">
@@ -344,10 +335,8 @@ export function RequirementTaskRows({runs, navigate, openResult, readOnly=false}
         {run.error && <small className="block form-error">{run.error}</small>}
       </div>
       <div className="button-group">
-        {!readOnly && run.status === 'failed' && <button className="secondary" disabled={retrying !== null} onClick={() => void retry(run.id)}>
-          {retrying === run.id ? '正在重试…' : '重试任务'}
-        </button>}
-        {openResult && resultReady && <button className="text-button" onClick={() => openResult(run.id)}>查看结果</button>}
+        {!readOnly && !run.read_only && <RetryTaskButton run={run}/>}
+        {resultReady && <button className="text-button" onClick={() => openResult(run)}>查看结果</button>}
         {!readOnly && kind === 'specification' && run.status === 'completed' && <button className="text-button" onClick={() => navigate('editor', `run~${run.id}`)}>编辑软需</button>}
         <button className="secondary" onClick={() => navigate('task', run.id)}>{detailLabel}</button>
         {!readOnly && !run.read_only && <DeleteRecordButton kind="agent_run" id={run.id} title={title}

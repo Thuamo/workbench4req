@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, func, delete
 from sqlalchemy.orm import Session
 from ..db import get_db
-from ..models import User, ModelConfig, Audit, Outbox, Setting, AuthSession, KnowledgeBase, Document, DocumentVersion, Requirement, Relation, ClarificationTask, ReviewTask, ReviewRequest, Conversation, AgentRun, Notification, Metric
+from ..models import User, ModelConfig, Audit, Outbox, Setting, AuthSession, KnowledgeBase, Document, DocumentVersion, Requirement, RequirementContext, Relation, ClarificationTask, ReviewRequest, Conversation, AgentRun, Notification, Metric
 from ..security import current_user, admin, cipher, hasher, audit, base_allowed, write_lock
 from ..schemas import AdminRegister, ModelInput
 from ..serialize import record
@@ -186,6 +186,26 @@ def notification_read(notification_id: str,user: User=Depends(current_user),db: 
     return record(n)
 
 
+def knowledge_activity(db, base_ids, own_documents):
+    published_at=func.coalesce(func.min(Audit.created_at),DocumentVersion.created_at)
+    publications=db.execute(select(Document.id,Document.title,DocumentVersion.id,published_at)
+        .select_from(Document)
+        .join(DocumentVersion,(DocumentVersion.id==Document.current_version_id)&(DocumentVersion.document_id==Document.id))
+        .outerjoin(Audit,(Audit.resource_id==DocumentVersion.id)&(Audit.action=='version.publish'))
+        .where(Document.base_id.in_(base_ids),active_filter('document',Document.id),
+               DocumentVersion.status=='published',DocumentVersion.publish_status=='published')
+        .group_by(Document.id,Document.title,DocumentVersion.id,DocumentVersion.created_at)
+        .order_by(published_at.desc(),DocumentVersion.id).limit(5)).all()
+
+    activity=[{'id':f'publication:{version_id}','kind':'publication','title':title,'label':'已入库','created_at':stamp.isoformat(),
+               'destination':{'page':'document','id':version_id,'document_id':document_id}}
+              for document_id,title,version_id,stamp in publications]
+    drafts=sorted((doc for doc in own_documents if not doc.current_version_id),key=lambda doc:doc.created_at,reverse=True)[:5]
+    activity.extend({'id':f'document:{d.id}','kind':'document','title':d.title,'label':'已创建文档','created_at':d.created_at.isoformat(),
+                     'destination':{'page':'document','id':d.id}} for d in drafts)
+    return sorted(activity,key=lambda item:item['created_at'],reverse=True)[:5]
+
+
 @router.get('/dashboard')
 def dashboard(user: User=Depends(current_user),db: Session=Depends(get_db)):
     bases=[b.id for b in db.scalars(select(KnowledgeBase)).all() if base_allowed(b,user)]
@@ -201,4 +221,13 @@ def dashboard(user: User=Depends(current_user),db: Session=Depends(get_db)):
     latest={m.requirement_id:m for m in metrics}
     trend=Counter(d.created_at.strftime('%Y-%m') for d in official)
     active_versions=[db.get(DocumentVersion,d.current_version_id) for d in official]
-    return {'counts':{'知识库':len(bases),'正式知识文件':len(official),'结构化需求':len(reqs),'待澄清任务':sum(t.status in ('pending','in_progress') for t in tasks),'已生成软需':len(generated),'待审核文件':sum(r.status in ('pending','in_review') for r in requests),'已发布软需':sum(d.kind=='specification' for d in official),'需求关联':len(own_relations)},'charts':{'需求类型':dict(Counter(tag for r in reqs for tag in r.tags.get('需求类型',[]))),'复杂度':dict(Counter(m.values.get('复杂度','未度量') for m in latest.values())),'生命周期':dict(Counter(r.state for r in reqs)),'澄清进度':dict(Counter(t.status for t in tasks)),'软需进度':dict(Counter(str(t.fields.get('软需进展') or '未填写') for t in tasks)),'审核状态':dict(Counter(r.status for r in requests)),'知识库增长':dict(sorted(trend.items())),'版本更新':dict(Counter(v.created_at.strftime('%Y-%m') for v in active_versions))},'recent':{'documents':[record(d) for d in sorted(own,key=lambda d:d.created_at,reverse=True)[:5]],'reviews':[record(r) for r in requests[-5:]],'conversations':[record(c) for c in db.scalars(select(Conversation).where(Conversation.owner_id==user.id).order_by(Conversation.created_at.desc()).limit(5)).all()]}}
+    detail_ids=set(db.scalars(select(RequirementContext.requirement_id).where(RequirementContext.requirement_id.in_([r.id for r in reqs]),RequirementContext.kind!='business')))
+    recent_documents=sorted(own,key=lambda d:d.created_at,reverse=True)[:5]
+    recent_conversations=db.scalars(select(Conversation).where(Conversation.owner_id==user.id).order_by(Conversation.created_at.desc()).limit(5)).all()
+    return {
+        'counts': {'知识库':len(bases),'正式知识文件':len(official),'结构化需求':len(reqs),'待澄清任务':sum(t.status in ('pending','in_progress') for t in tasks),'已生成软需':len(generated),'待审核文件':sum(r.status in ('pending','in_review') for r in requests),'已发布软需':sum(d.kind=='specification' for d in official),'需求关联':len(own_relations)},
+        'charts': {'需求类型':dict(Counter(tag for r in reqs for tag in r.tags.get('需求类型',[]))),'复杂度':dict(Counter(m.values.get('复杂度','未度量') for m in latest.values())),'生命周期':dict(Counter(r.state for r in reqs)),'澄清进度':dict(Counter(t.status for t in tasks)),'软需进度':dict(Counter(str(t.fields.get('软需进展') or '未填写') for t in tasks)),'审核状态':dict(Counter(r.status for r in requests)),'知识库增长':dict(sorted(trend.items())),'版本更新':dict(Counter(v.created_at.strftime('%Y-%m') for v in active_versions))},
+        'requirement_progress':dict(Counter(r.state for r in reqs if r.id not in detail_ids)),
+        'activity':knowledge_activity(db,bases,own),
+        'recent': {'documents':[record(d) for d in recent_documents],'reviews':[record(r) for r in requests[-5:]],'conversations':[record(c) for c in recent_conversations]},
+    }

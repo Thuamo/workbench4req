@@ -23,6 +23,7 @@ router=APIRouter(tags=['需求与澄清'])
 
 from ..services.requirement_packs import (Stage, lock_requirement, create_pack, pack_for, pack_record, remove_pack,
                                          attach_versions, workspace_packs, linked_versions)
+from ..services.clarification_items import collect_items, row_record, update_item
 
 
 class NewPack(Strict):
@@ -31,6 +32,38 @@ class NewPack(Strict):
 
 class AttachPackDocuments(Strict):
     version_ids: list[str] = Field(min_length=1,max_length=50)
+
+
+class ClarificationItemInput(Strict):
+    focused: bool | None = None
+    conclusion: str | None = Field(default=None, max_length=10000)
+    expected_conclusion: str | None = None
+
+
+@router.get('/requirements/{requirement_id}/packs/{pack_id}/clarification-items')
+def clarification_items(requirement_id: str, pack_id: str, user: User=Depends(current_user), db: Session=Depends(get_db)):
+    requirement = db.scalar(select(Requirement).where(Requirement.id==requirement_id, readable_requirements(user)))
+    if not requirement:
+        raise HTTPException(404, '业务需求不存在或无权限')
+    pack_for(db, requirement.id, pack_id)
+    rows, runs = collect_items(db, user, requirement, pack_id)
+    own = requirement.owner_id==user.id and user.role!=DEVELOPMENT_MEMBER
+    return {'items': [row_record(row, own) for row in rows.values()], 'runs': runs}
+
+
+@router.patch('/requirements/{requirement_id}/packs/{pack_id}/clarification-items/{item_id}')
+def clarification_item_edit(requirement_id: str, pack_id: str, item_id: str, data: ClarificationItemInput,
+                            user: User=Depends(current_user), db: Session=Depends(get_db)):
+    if (data.focused is None) == (data.conclusion is None):
+        raise HTTPException(422, '请选择标记重点或记录结论')
+    write_lock(db)
+    requirement = lock_requirement(db, user, requirement_id)
+    pack_for(db, requirement.id, pack_id)
+    rows, _ = collect_items(db, user, requirement, pack_id)
+    if item_id not in rows:
+        raise HTTPException(404, '澄清问题已不可用，请刷新后查看')
+    update_item(db, user, requirement, pack_id, rows[item_id], data)
+    return {'updated': True}
 
 
 class DeletePack(Strict):

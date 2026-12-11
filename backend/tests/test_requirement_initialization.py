@@ -118,6 +118,16 @@ def test_launch_pack_tasks_is_atomic_and_groups_tasks_by_stage(setup):
     for name,stage in workspace_pack()['stages'].items():
         assert {run['id'] for run in stage['runs']}==expected[name]
 
+    assert workspace_pack()['initialization']['skills']
+    repeated = member.post(endpoint, json={**data, 'request_id': str(uuid4())})
+    assert repeated.status_code == 200, repeated.text
+    repeated_ids = repeated.json()['task_ids']
+    assert repeated_ids.keys() == task_ids.keys()
+    assert set(repeated_ids.values()).isdisjoint(task_ids.values())
+    assert {run['id'] for stage in workspace_pack()['stages'].values() for run in stage['runs']} == (
+        set(task_ids.values()) | set(repeated_ids.values())
+    )
+
 
 def test_launch_quality_uses_selected_specification_as_target(setup):
     clients,base=setup
@@ -317,7 +327,8 @@ def test_launch_mixes_basic_and_extra_skills_and_replays_the_same_submission(set
     uml_run = next(run for run in state['runs'] if run['id']==ids[f'skill:{uml_id}'])
     assert uml_run['inputs']['diagram_types'] == ['sequence']
     assert uml_run['requirement_skill_task'] is True
-    assert member.post(endpoint, json={'basic_tasks': ['impact']}).json()['created_count'] == 0
+    repeated = member.post(endpoint, json={'basic_tasks': ['impact']}).json()
+    assert repeated['created_count'] == 1 and repeated['task_ids']['impact'] != ids['impact']
     assert member.post(endpoint, json={'skill_ids': [custom_id], 'request_id': str(uuid4())}).json()['created_count'] == 1
 
 

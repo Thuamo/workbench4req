@@ -1,4 +1,8 @@
+import asyncio
 import json,re
+from contextlib import suppress
+from contextvars import ContextVar
+from threading import Event
 from urllib.parse import urlsplit
 from datetime import datetime
 import httpx
@@ -8,6 +12,27 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from ..models import ModelConfig, Audit
 from ..security import cipher
+
+
+model_call_cancel: ContextVar[Event | None] = ContextVar('model_call_cancel', default=None)
+
+
+async def _cancellable_model_post(url, request_headers, body, timeout, cancelled):
+    if cancelled.is_set():
+        raise RuntimeError('任务执行已收到重试请求')
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        request = asyncio.create_task(client.post(url, headers=request_headers, json=body))
+        try:
+            while not cancelled.is_set():
+                done, _ = await asyncio.wait({request}, timeout=0.25)
+                if done:
+                    return request.result()
+            raise RuntimeError('任务执行已收到重试请求')
+        finally:
+            if not request.done():
+                request.cancel()
+                with suppress(asyncio.CancelledError):
+                    await request
 
 
 class ModelServiceError(RuntimeError):
@@ -56,16 +81,23 @@ def complete(db: Session, actor_id: str, messages: list, json_output: bool=False
     if json_output:
         body['response_format']={'type':'json_object'}
     try:
-        with httpx.Client(timeout=httpx.Timeout(300, read=read_timeout),follow_redirects=False) as client:
-            response=client.post(config.base_url.rstrip('/')+'/chat/completions',headers=headers(config),json=body)
-            if response.status_code>=400:
-                try:
-                    error=response.json().get('error',{})
-                    code=error.get('code','') if isinstance(error,dict) else ''
-                except (ValueError,AttributeError): code=''
-                raise ModelServiceError(response.status_code,code)
-            try: result=response.json()
-            except ValueError: raise ModelServiceError(502,'invalid_response')
+        timeout=httpx.Timeout(300, read=read_timeout)
+        url=config.base_url.rstrip('/')+'/chat/completions'
+        request_headers=headers(config)
+        cancelled=model_call_cancel.get()
+        if cancelled is None:
+            with httpx.Client(timeout=timeout,follow_redirects=False) as client:
+                response=client.post(url,headers=request_headers,json=body)
+        else:
+            response=asyncio.run(_cancellable_model_post(url,request_headers,body,timeout,cancelled))
+        if response.status_code>=400:
+            try:
+                error=response.json().get('error',{})
+                code=error.get('code','') if isinstance(error,dict) else ''
+            except (ValueError,AttributeError): code=''
+            raise ModelServiceError(response.status_code,code)
+        try: result=response.json()
+        except ValueError: raise ModelServiceError(502,'invalid_response')
     except httpx.TimeoutException: raise ModelServiceError(504,'timeout') from None
     except httpx.RequestError: raise ModelServiceError(502,'connection_error') from None
     trace={'model_config_id':config.id,'model':config.model,'usage':result.get('usage',{}),'elapsed_ms':round((datetime.now()-started).total_seconds()*1000),'prompt_hash':__import__('hashlib').sha256(json.dumps(messages,ensure_ascii=False).encode()).hexdigest()}

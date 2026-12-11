@@ -1,6 +1,7 @@
+from datetime import datetime
 from sqlalchemy import select
 from app.db import SessionLocal
-from app.models import AgentRun, RequirementContext, Notification, DocumentVersion, Question
+from app.models import AgentRun, Audit, Document, DocumentVersion, KnowledgeBase, RequirementContext, Question
 from test_editing_workflow import fixture_run, start_protocol_run
 
 
@@ -51,13 +52,63 @@ def test_workspace_review_and_notification_destinations_are_authorized(setup):
     workspace=member.get('/requirements/'+requirement['id']+'/workspace').json()
     assert workspace['stage']['code']=='reviewing'
     assert workspace['reviews'][0]['id']==review.json()['id']
-    items=clients['review_a'][0].get('/work-items').json()
-    assert any(item['stage']=='review_todo' and item['destination']['id']==review.json()['id'] for item in items)
-    notifications=clients['review_a'][0].get('/notifications').json()
+    reviewer=clients['review_a'][0]
+    review_id=review.json()['id']
+    item=next(item for item in reviewer.get('/work-items').json() if item['destination']['id']==review_id)
+    assert item['stage']=='review_todo' and item['requirement_numbers']==[requirement['number']]
+    assert item['updated_at']==item['created_at']
+    notifications=reviewer.get('/notifications').json()
     assert any(n['destination'] and n['destination']['page'] in ('reviews','document') for n in notifications)
     assert clients['other'][0].get('/notifications').json()==[]
     if notifications:
         assert clients['other'][0].post('/notifications/'+notifications[0]['id']+'/read').status_code==404
+    added=reviewer.post(f"/versions/{saved['id']}/comments",json={'quote':'确认正文','content':'请补全规则依据'})
+    assert added.status_code==200,added.text
+    dashboard=member.get('/dashboard').json()
+    assert sum(dashboard['requirement_progress'].values())==1
+    assert dashboard['activity'] and all(event['destination']['page']=='document' for event in dashboard['activity'])
+    task_id=reviewer.get('/reviews/'+review_id).json()['tasks'][0]['id']
+    assert reviewer.post('/review-tasks/'+task_id+'/decision',json={'decision':'returned','comment':'补全规则依据'}).status_code==200
+    returned=next(item for item in member.get('/work-items').json() if item['stage']=='returned')
+    assert returned['requirement_numbers']==[requirement['number']]
+    assert returned['updated_at']>returned['created_at']
+    assert returned['destination']=={'page':'reviews','id':review_id}
+
+
+def test_home_knowledge_activity_respects_library_access_and_shows_the_first_publication(setup):
+    clients,_=setup
+    owner,owner_id=clients['member']
+    reader=clients['other'][0]
+    first_publication=datetime(2026,10,1,4)
+    with SessionLocal() as db:
+        public=KnowledgeBase(name='公开资料',public=True)
+        private=KnowledgeBase(name='内部资料',public=False,member_ids=[owner_id])
+        db.add_all([public,private])
+        db.flush()
+
+        def publish(base,title):
+            doc=Document(owner_id=owner_id,base_id=base.id,title=title)
+            db.add(doc)
+            db.flush()
+            version=DocumentVersion(document_id=doc.id,creator_id=owner_id,label='V1.0',filename='guide.txt',file_hash='test',
+                                    status='published',publish_status='published')
+            db.add(version)
+            db.flush()
+            doc.current_version_id=version.id
+            return doc.id,version.id
+
+        document_id,version_id=publish(public,'共享指引')
+        publish(private,'内部指引')
+        db.add(Document(owner_id=owner_id,base_id=public.id,title='未发布草稿'))
+        db.add_all([Audit(action='version.publish',resource_id=version_id,created_at=stamp)
+                    for stamp in (first_publication,datetime(2026,10,2,4))])
+        db.commit()
+
+    events=reader.get('/dashboard').json()['activity']
+    assert len(events)==1 and events[0]['kind']=='publication'
+    assert events[0]['created_at']==first_publication.isoformat()
+    assert events[0]['destination']=={'page':'document','id':version_id,'document_id':document_id}
+    assert {event['title'] for event in owner.get('/dashboard').json()['activity']}=={'共享指引','内部指引','未发布草稿'}
 
 
 def test_changed_clarification_warns_without_overwriting_document(setup):

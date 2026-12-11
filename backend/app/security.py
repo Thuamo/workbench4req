@@ -24,6 +24,8 @@ DEVELOPMENT_READ_ROUTES = {
     '/versions/{version_id}/source-preview/page/{page}',
     '/versions/{id}/comments', '/document-images/{id}',
     '/requirements', '/requirements/{requirement_id}/workspace', '/relations',
+    '/requirements/{requirement_id}/packs/{pack_id}/clarification-items',
+    '/requirements/{requirement_id}/packs/{pack_id}/capability-analysis',
     '/processing-tasks', '/processing-tasks/{id}',
     '/conversations', '/conversations/{conversation_id}/messages',
 }

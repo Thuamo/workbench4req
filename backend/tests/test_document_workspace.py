@@ -1,6 +1,7 @@
 """Workspace edits and proposals use isolated SQLite fixtures and no real model calls."""
 import io,json,zipfile
 from unittest.mock import patch
+from urllib.parse import unquote
 from sqlalchemy import select,func
 from app.db import SessionLocal
 from app.models import DocumentWorkspace,DocumentVersion,DocumentProposal,DocumentChange,ModelConfig
@@ -9,6 +10,38 @@ from test_editing_workflow import fixture_run
 
 def tree(text='人工正文'):
     return {'type':'doc','content':[{'type':'heading','attrs':{'level':1},'content':[{'type':'text','text':'需求背景'}]},{'type':'paragraph','content':[{'type':'text','text':text,'marks':[{'type':'bold'}]}]}]}
+
+
+def test_generated_specification_name_follows_the_linked_requirement(setup):
+    member, base, run_id, requirement=fixture_run(setup)
+    updated=member.patch(f"/requirements/{requirement['id']}?expected_revision={requirement['revision']}",json={
+        'number':'RM_00048616','title':'放款审核功能优化',
+    })
+    assert updated.status_code==200,updated.text
+    expected='RM_00048616_放款审核功能优化_软件需求说明书'
+    response=member.post('/document-workspaces/open',json={'run_id':run_id})
+    assert response.status_code==200,response.text
+    workspace=response.json()
+    assert workspace['title']==expected
+    path=f"/document-workspaces/{workspace['id']}"
+    saved=member.put(path,json={'expected_revision':workspace['revision'],'title':workspace['title'],
+                                'label':workspace['label'],'base_id':base,'content_json':tree()})
+    assert saved.status_code==200,saved.text
+    confirmed=member.post(path+'/confirm',json={'expected_revision':saved.json()['revision']})
+    assert confirmed.status_code==200,confirmed.text
+    version=confirmed.json()
+    assert version['filename']==expected+'.md'
+    assert member.get('/documents/'+version['document_id']).json()['title']==expected
+    exported=member.get('/versions/'+version['id']+'/export')
+    assert exported.status_code==200,exported.text
+    assert unquote(exported.headers['content-disposition']).endswith("filename*=UTF-8''"+expected+'.docx')
+
+
+def test_save_run_uses_requirement_title_without_an_explicit_name(setup):
+    member, base, run_id, requirement=fixture_run(setup)
+    response=member.post(f'/agent-runs/{run_id}/save',json={'base_id':base})
+    assert response.status_code==200,response.text
+    assert response.json()['filename']==f"{requirement['number']}_{requirement['title']}_软件需求说明书.md"
 
 
 def test_duplicate_body_cleanup_is_preview_only_until_confirmed(setup):

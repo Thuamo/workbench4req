@@ -1,10 +1,11 @@
-from sqlalchemy import select
+from sqlalchemy import func, select
 from datetime import datetime
-from ..models import RequirementContext, Document, DocumentVersion, AgentRun, SkillVersion, ReviewRequest, ReviewTask, Requirement, Notification, User, Question, DocumentWorkspace
+from ..models import RequirementContext, Document, DocumentVersion, AgentRun, AgentStep, SkillVersion, ReviewRequest, ReviewTask, Requirement, Notification, User, Question, DocumentWorkspace
 from ..serialize import record
 from ..security import can_version, owned
 from .processing_tasks import linked_id,task_context
 from .deletion import active_filter, is_deleted, requirement_filter
+from .document_requirements import requirement_numbers_by_version
 
 
 def context_for(db, requirement, kind=None, parent_id=None, run_id=None):
@@ -54,6 +55,10 @@ def run_stage(run,workflow='specification',db=None):
     if workflow=='uml': return ('completed','UML 任务已完成','查看图稿')
     if workflow=='mind_map': return ('completed','思维导图已生成','查看导图')
     if workflow=='ppt_report': return ('completed','一页汇报 PPT 已生成','查看汇报')
+    if workflow=='clarification' and run.status=='completed' and db and linked_id(db,run):
+        return ('completed','缺口识别已完成','查看澄清问题')
+    if workflow=='impact' and run.status=='completed' and run.inputs.get('_capability_analysis'):
+        return ('completed','结构化与影响分析已完成','查看分析清单')
     if workflow!='specification': return ('analysis_ready','分析已完成 · 待处理候选','处理分析候选')
     if db:
         workspace=db.scalar(select(DocumentWorkspace).where(DocumentWorkspace.run_id==run.id,DocumentWorkspace.owner_id==run.owner_id))
@@ -97,6 +102,7 @@ def work_items(db,user):
     from ..models import RequirementPackSpecification
     from .requirement_packs import run_pack_id
     items=[]
+    item_versions={}
     for run in db.scalars(select(AgentRun).where(AgentRun.owner_id==user.id,active_filter('agent_run',AgentRun.id)).order_by(AgentRun.created_at.desc())).all():
         rid=linked_id(db,run)
         if rid and not db.scalar(select(Requirement.id).where(Requirement.id==rid,requirement_filter())): continue
@@ -104,7 +110,7 @@ def work_items(db,user):
         saved=db.get(DocumentVersion,run.result.get('saved_version_id')) if run.result.get('saved_version_id') else None
         if saved and is_deleted(db,'document',saved.document_id): continue
         workflow=db.get(SkillVersion,run.skill_version_id).config.get('workflow','qa')
-        if workflow=='qa': continue
+        if workflow=='qa' or (rid and run.status=='completed' and (workflow=='clarification' or run.inputs.get('_capability_analysis'))): continue
         if workflow=='ledger_fill' and run.result.get('saved_ledger_task_id'):continue
         destination={'page':'task','id':run.id}
         workspace=db.scalar(select(DocumentWorkspace).where(DocumentWorkspace.run_id==run.id,DocumentWorkspace.owner_id==user.id))
@@ -121,7 +127,8 @@ def work_items(db,user):
         else:
             code,label,action=run_stage(run,workflow,db)
             if run.status=='completed' and workflow=='specification' and code!='local_change_ready': destination={'page':'editor','id':'run~'+run.id}
-        items.append({'id':'run:'+run.id,'title':str(run.inputs.get('task','生成任务'))[:300],'stage':code,'label':label,'action':action,'created_at':run.created_at.isoformat(),'destination':destination,'requirement_id':rid})
+        draft_time=workspace.updated_at.isoformat() if has_draft else (run.result.get('editor_draft') or {}).get('updated_at')
+        items.append({'id':'run:'+run.id,'title':str(run.inputs.get('task','生成任务'))[:300],'stage':code,'label':label,'action':action,'created_at':run.created_at.isoformat(),'updated_at':draft_time,'destination':destination,'requirement_id':rid})
     for doc in db.scalars(select(Document).where(active_filter('document',Document.id),Document.owner_id==user.id,Document.kind=='specification')).all():
         home=db.scalar(select(RequirementPackSpecification.pack_id).where(RequirementPackSpecification.document_id==doc.id))
         if doc.requirement_id and is_deleted(db,'requirement_pack',home or doc.requirement_id): continue
@@ -130,26 +137,53 @@ def work_items(db,user):
         code,label,action=version_stage(version)
         workspace=db.scalar(select(DocumentWorkspace).where(DocumentWorkspace.document_id==doc.id,DocumentWorkspace.owner_id==user.id))
         destination={'page':'document','id':version.id,'document_id':doc.id}
+        changed_at=version.created_at
         if workspace and workspace.content_json and workspace.confirmed_revision!=workspace.revision:
             code,label,action='editing','编辑中 · 工作草稿已保存','继续编辑'
             destination={'page':'editor','id':'version~'+version.id}
+            changed_at=workspace.updated_at
+        elif code in ('returned','reviewing','publishing','publish_failed'):
+            review=db.scalar(select(ReviewRequest).where(ReviewRequest.version_id==version.id))
+            if review:
+                changed_at=db.scalar(select(func.max(ReviewTask.decided_at)).where(ReviewTask.request_id==review.id)) or review.created_at
+                if code=='returned':
+                    action='查看批注'
+                    destination={'page':'reviews','id':review.id}
         if code in ('published','historical'): continue
-        items.append({'id':'version:'+version.id,'title':doc.title,'stage':code,'label':label,'action':action,'created_at':version.created_at.isoformat(),'destination':destination,'requirement_id':doc.requirement_id})
+        key='version:'+version.id
+        item_versions[key]=version.id
+        items.append({'id':key,'title':doc.title,'stage':code,'label':label,'action':action,'created_at':version.created_at.isoformat(),'updated_at':changed_at.isoformat(),'destination':destination,'requirement_id':doc.requirement_id})
     for task in db.scalars(select(ReviewTask).where(ReviewTask.reviewer_id==user.id,ReviewTask.decision=='pending')).all():
         review=db.get(ReviewRequest,task.request_id)
         if not review or review.status not in ('pending','in_review'): continue
         version=db.get(DocumentVersion,review.version_id)
         doc=db.get(Document,version.document_id)
-        items.append({'id':'review:'+review.id,'title':doc.title,'stage':'review_todo','label':'待我审核','action':'查看并审核','created_at':review.created_at.isoformat(),'destination':{'page':'reviews','id':review.id},'requirement_id':None})
+        key='review:'+review.id
+        item_versions[key]=version.id
+        items.append({'id':key,'title':doc.title,'stage':'review_todo','label':'待我审核','action':'查看申请','created_at':review.created_at.isoformat(),'destination':{'page':'reviews','id':review.id},'requirement_id':None})
     for question in db.scalars(select(Question).where(active_filter('question',Question.id),Question.owner_id==user.id,Question.status.in_(['open','answered']))).all():
         origin=db.get(AgentRun,question.evidence.get('agent_run_id')) if question.evidence.get('agent_run_id') else None
         pack_id=question.evidence.get('requirement_pack_id') or run_pack_id(question.requirement_id,origin.inputs if origin else {})
         if pack_id and is_deleted(db,'requirement_pack',pack_id): continue
-        items.append({'id':'question:'+question.id,'title':question.description[:300],'stage':'clarification','label':'澄清待反馈' if question.status=='open' else '反馈已填写 · 待确认结论','action':'处理澄清问题','created_at':question.created_at.isoformat(),'destination':{'page':'requirement','id':question.requirement_id} if question.requirement_id else {'page':'clarification','id':''},'requirement_id':question.requirement_id})
+        target={'page':'requirement','id':question.requirement_id,'tab':'clarification-analysis','pack':pack_id} if question.requirement_id else {'page':'clarification','id':''}
+        items.append({'id':'question:'+question.id,'title':question.description[:300],'stage':'clarification','label':'澄清待反馈' if question.status=='open' else '反馈已填写 · 待确认结论','action':'处理澄清','created_at':question.created_at.isoformat(),'destination':target,'requirement_id':question.requirement_id})
     if user.role=='super_admin':
         shown={item['destination'].get('id') for item in items if item['destination']['page']=='reviews'}
         for review in db.scalars(select(ReviewRequest).where(ReviewRequest.status.in_(['pending','in_review']))).all():
             if review.id in shown: continue
             version=db.get(DocumentVersion,review.version_id);doc=db.get(Document,version.document_id)
-            items.append({'id':'review:'+review.id,'title':doc.title,'stage':'review_todo','label':'全部待审核 · 管理员可查看','action':'查看会签任务','created_at':review.created_at.isoformat(),'destination':{'page':'reviews','id':review.id},'requirement_id':None})
-    return sorted(items,key=lambda item:item['created_at'],reverse=True)
+            key='review:'+review.id
+            item_versions[key]=version.id
+            items.append({'id':key,'title':doc.title,'stage':'review_todo','label':'全部待审核 · 管理员可查看','action':'查看会签任务','created_at':review.created_at.isoformat(),'destination':{'page':'reviews','id':review.id},'requirement_id':None})
+    requirement_ids={item['requirement_id'] for item in items if item['requirement_id']}
+    numbers=dict(db.execute(select(Requirement.id,Requirement.number).where(Requirement.id.in_(requirement_ids),requirement_filter())).tuples().all())
+    version_numbers=requirement_numbers_by_version(db,user,set(item_versions.values()),for_review=True)
+    run_ids=[item['id'].removeprefix('run:') for item in items if item['id'].startswith('run:')]
+    latest_steps=dict(db.execute(select(AgentStep.run_id,func.max(AgentStep.created_at)).where(AgentStep.run_id.in_(run_ids)).group_by(AgentStep.run_id)).tuples().all())
+    for item in items:
+        associated=set(version_numbers.get(item_versions.get(item['id']),()))
+        if number:=numbers.get(item['requirement_id']): associated.add(number)
+        item['requirement_numbers']=sorted(associated)
+        step=latest_steps.get(item['id'].removeprefix('run:'))
+        item['updated_at']=item.get('updated_at') or (step.isoformat() if step else item['created_at'])
+    return sorted(items,key=lambda item:item['updated_at'],reverse=True)

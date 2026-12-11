@@ -5,7 +5,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt, Command
 from langgraph.checkpoint.sqlite import SqliteSaver
 from sqlalchemy import select
-from ..models import AgentRun, AgentStep, SkillVersion, ModelConfig, User, DocumentVersion, Question,Requirement
+from ..models import AgentRun, AgentStep, SkillVersion, ModelConfig, User, Document, DocumentVersion, Question,Requirement
 from ..db import SessionLocal
 from ..config import settings
 from ..security import require_version,digest,write_lock
@@ -57,6 +57,8 @@ class State(TypedDict, total=False):
     analysis: dict
     clarification: dict
     impact: dict
+    capability_report: dict
+    capability_analysis: bool
     outline: list[str]
     sections: list[dict]
     review: dict
@@ -145,11 +147,11 @@ def ask(state: State,agent: str,instruction: str, *, candidate_field: CandidateF
 
 
 def supervisor(state: State) -> dict:
-    _,config,_,_=context(state)
+    inputs,config,_,_=context(state)
     from .ledger_fill import workflow
     selected=workflow(config)
     step(state['run_id'],'Supervisor Agent','已选择技能工作流',{'workflow':selected})
-    return {'workflow':selected}
+    return {'workflow':selected, 'capability_analysis':True} if inputs.get('_capability_analysis') else {'workflow':selected}
 
 
 def ledger_fill(state: State) -> dict:
@@ -198,7 +200,10 @@ def knowledge(state: State) -> dict:
         user=db.get(User,owner)
         from .qa import collect
         from ..schemas import ChatInput
-        evidence,meta=collect(db,user,ChatInput(content=inputs['task'],qa_mode='analysis',scopes=['formal','mine','selected'],version_ids=inputs.get('source_version_ids',[])),[],base_ids=inputs.get('base_ids') or config.get('base_ids'),can_search='search' in config['allowed_tools'],can_read='read_source' in config['allowed_tools'],include_task_records=False)
+        if inputs.get('_capability_analysis'):
+            evidence,meta=[],{'warnings':[], 'scopes':['selected','formal']}
+        else:
+            evidence,meta=collect(db,user,ChatInput(content=inputs['task'],qa_mode='analysis',scopes=['formal','mine','selected'],version_ids=inputs.get('source_version_ids',[])),[],base_ids=inputs.get('base_ids') or config.get('base_ids'),can_search='search' in config['allowed_tools'],can_read='read_source' in config['allowed_tools'],include_task_records=False)
         # Use the same authorized retrieval engine as Chat. Explicit Work input retains
         # full bounded text because generation needs coverage beyond a query's top hits.
         evidence=[c for c in evidence if c.get('document_version_id') not in inputs.get('source_version_ids',[]) and c.get('record_kind')!='agent_run']
@@ -210,6 +215,17 @@ def knowledge(state: State) -> dict:
                 version=require_version(db,vid,user)
                 if inputs.get('_requirement_pack_id') or inputs.get('_initialization_task') or inputs.get('_initialization') or inputs.get('_quality_version_id'):
                     ensure_active(db,'document',version.document_id)
+                if inputs.get('_capability_analysis'):
+                    from .knowledge_consolidation import Input, excerpts
+                    doc=db.get(Document,version.document_id)
+                    doc_budget=min(12000,42000//max(1,len(explicit_ids)))
+                    for index,block in enumerate(excerpts(Input(doc,version,''),doc_budget)):
+                        evidence.append({'citation_id':f'input:{vid}:{index}', 'document_id':doc.id, 'document_version_id':vid,
+                            'title':doc.title,'version':version.label,'locator':block['locator'],'excerpt':block['text'],
+                            'role':'input','formal':version.publish_status=='published'})
+                    if len(version.content)>doc_budget:
+                        meta['warnings'].append(f'{doc.title} 使用分段取样，建议核对遗漏。')
+                    continue
                 # Explicit private inputs are labelled, never added to official retrieval index.
                 entry={'citation_id':version.id,'document_version_id':version.id,'title':version.filename,'version':version.label,'locator':'显式输入全文','excerpt':version.content[:budget],'status':version.status,'current':False}
                 if inputs.get('_quality_version_id'):
@@ -258,6 +274,10 @@ def analyze(state,field,agent,instruction, *, candidate_field: CandidateField | 
 
 
 def requirement(state: State) -> dict:
+    if state.get('capability_analysis'):
+        from .capability_analysis import EXTRACT, extract_changes
+        result=ask(state,'Requirement Agent',EXTRACT)
+        return {'analysis': {'items':extract_changes(result['items'],state.get('evidence',[]))}}
     return analyze(state,'analysis','Requirement Agent','逐条提取原子需求候选，记录 title/description/tags/source_citation_id。tags 使用分类到字符串列表的对象，例如 {"系统":["信贷系统"],"标签":["影像自动标记"]}，没有标签时用空对象。识别需求编号、适用系统与项目、当前行为和目标行为、参与角色、系统边界及待确认事项。相同编号的不同台账行保留，不擅自合并。不得补造金融规则。知识问答则在 answer 中给出带引用的回答。')
 
 
@@ -266,6 +286,21 @@ def clarification(state: State) -> dict:
 
 
 def impact(state: State) -> dict:
+    if state.get('capability_analysis'):
+        inputs,config,owner,_=context(state)
+        from .capability_analysis import COMPARE, build_report, matching_evidence
+        changes=[{**item} for item in state['analysis']['items']]
+        with SessionLocal() as db:
+            target, comparisons=matching_evidence(db,db.get(User,owner),inputs,inputs.get('base_ids') or config.get('base_ids'),changes) if 'search' in config['allowed_tools'] else (None,[])
+        evidence=state.get('evidence',[])
+        compact=[{key:source[key] for key in source if key!='excerpt'} | {'excerpt':source['excerpt'][:950]} for source in comparisons]
+        compared=ask({**state,'evidence':[*evidence,*compact]},'Impact Agent',COMPARE,candidate_field='relations') if changes else {}
+        report=build_report(changes,compared,evidence,comparisons,target)
+        with SessionLocal() as db:
+            run=db.get(AgentRun,state['run_id'])
+            run.citations=report['sources']
+            db.commit()
+        return {'capability_report':report,'impact':{'relations':[], 'answer':compared.get('answer','')}}
     return analyze(state,'impact','Impact Agent','在 relations 中生成变更影响矩阵，每条记录 kind/description/system/function/flow/field/interface/evidence_kind/source_citation_id；区分有直接证据的事实与建议核实的推断；全部保持候选，不能自动确认为已批准规则。',candidate_field='relations')
 
 
@@ -346,7 +381,7 @@ def build_graph(checkpointer):
     graph.add_edge('ledger_fill',END)
     graph.add_conditional_edges('requirement',lambda s: {'qa':'review','analysis':'review','quality':'review','clarification':'clarification','impact':'impact','specification':'clarification'}[s['workflow']])
     graph.add_conditional_edges('clarification',lambda s:'impact' if s['workflow']=='specification' else 'review')
-    graph.add_conditional_edges('impact',lambda s:'outline' if s['workflow']=='specification' else 'review')
+    graph.add_conditional_edges('impact',lambda s:'outline' if s['workflow']=='specification' else END if 'capability_report' in s else 'review')
     graph.add_conditional_edges('outline',lambda state:'human' if not state.get('confirmed') and context(state)[1].get('human_confirmation',True) else 'document')
     graph.add_edge('human','document')
     graph.add_edge('document','review')

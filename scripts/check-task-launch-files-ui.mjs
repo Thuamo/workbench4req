@@ -77,15 +77,22 @@ try{
     }
     break;
    }
-   case '/requirements/req/packs/pack/launch-tasks':
-    launches.push(request.postDataJSON());
-    for(const [stage,workflow,title,extra] of [['clarification','impact','变更影响分析',false],
-       ['specification','uml','UML 图生成',true],['consolidation','mind_map','思维导图',true]]){
-     runs[stage].push({id:workflow,workflow,skill_name:title,requirement_skill_task:extra,status:'pending',
+   case '/requirements/req/packs/pack/launch-tasks': {
+    const launch=request.postDataJSON();
+    launches.push(launch);
+    const task_ids={};
+    for(const [stage,workflow,title,skillId] of [['clarification','impact','变更影响分析',null],
+       ['specification','uml','UML 图生成','uml-skill'],['consolidation','mind_map','思维导图','map-skill']]){
+     const selection=launch.stages.find(item=>item.stage===stage);
+     if(!(skillId?selection?.skill_ids.includes(skillId):selection?.basic_tasks.includes(workflow)))continue;
+     const id=workflow+'-'+launches.length;
+     task_ids[skillId?'skill:'+skillId:workflow]=id;
+     runs[stage].push({id,workflow,skill_name:title,requirement_skill_task:!!skillId,status:'pending',
       created_at:now,stage_label:'已排队',inputs:{task:title},result:{}});
     }
-    body={task_ids:{impact:'impact','skill:uml-skill':'uml','skill:map-skill':'mind_map'}};
+    body={task_ids};
     break;
+   }
   }
   await route.fulfill({status,contentType:'application/json',body:JSON.stringify(body)});
  });
@@ -152,8 +159,22 @@ try{
  await stagePanel.getByRole('heading',{name:'已有业务文件',exact:true}).waitFor();
  assert.equal(await stagePanel.getByRole('button',{name:'查看版本',exact:true}).count(),3);
  assert.equal(await stagePanel.getByRole('button',{name:'关联文档',exact:true}).count(),0);
+
+ await page.getByRole('button',{name:'发起任务',exact:true}).click();
+ await selection.getByRole('button',{name:'一键选择基础任务',exact:true}).click();
+ await selection.getByRole('button',{name:'下一步（4 项）',exact:true}).waitFor();
+ await selection.getByRole('button',{name:'取消全选基础任务',exact:true}).click();
+ await selection.getByRole('checkbox',{name:'变更影响分析',exact:true}).check();
+ await selection.getByRole('button',{name:'下一步（1 项）',exact:true}).click();
+ await settings.getByRole('checkbox',{name:/已有业务文件/}).check();
+ await confirm.click();
+ await settings.waitFor({state:'hidden'});
+ assert.equal(launches.length,2);
+ assert.notEqual(launches[1].request_id,launch.request_id);
+ assert.deepEqual(launches[1].stages.map(stage=>stage.basic_tasks),[['impact']]);
+ assert.equal(runs.clarification.length,2);
  assert.deepEqual(errors,[]);
- console.log('Package entry, one submission for three stages, upload retry, parsing, and stage task lists verified.');
+ console.log('Package entry, file selection, stage task lists, and repeated basic task launches verified.');
 }finally{
  await browser.close();
 }

@@ -7,7 +7,7 @@ still uses the complete original JSON, never the partial preview.
 
 
 class ClaimTextStream:
-    def __init__(self):
+    def __init__(self, *, list_items=True):
         self.stack=[]
         self.started=False
         self.invalid=False
@@ -20,6 +20,7 @@ class ClaimTextStream:
         self.high=None
         self.primitive=False
         self.claims=0
+        self.prefix='- ' if list_items else ''
         self.output=[]
 
     def _finish_value(self):
@@ -40,7 +41,7 @@ class ClaimTextStream:
         if self.visible:
             frame=self.stack[-1]
             if not frame.get('displayed'):
-                self.output.append('\n\n- ' if self.claims else '- ')
+                self.output.append(('\n\n' if self.claims else '')+self.prefix)
                 self.claims+=1;frame['displayed']=True
             self.output.append(ch)
 

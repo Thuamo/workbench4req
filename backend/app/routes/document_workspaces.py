@@ -6,16 +6,16 @@ from typing import Literal
 from sqlalchemy import or_,select,update
 from sqlalchemy.orm import Session
 from ..db import get_db
-from ..models import DocumentWorkspace as Workspace,DocumentAssistantMessage as Message,DocumentProposal as Proposal,DocumentChange as Change,Document,DocumentVersion,DocumentComment,DocumentImage,AgentRun,SkillVersion,User,Folder,ModelConfig,Requirement,now
+from ..models import DocumentWorkspace as Workspace,DocumentAssistantMessage as Message,DocumentProposal as Proposal,DocumentChange as Change,Document,DocumentVersion,DocumentComment,DocumentImage,AgentRun,SkillVersion,User,Folder,ModelConfig,Requirement,ReviewRequest,ReviewTask,now
 from ..security import current_user,owned,can_version,require_version,require_base,write_lock,audit,digest
 from ..serialize import record
-from ..services.deletion import ensure_active
+from ..services.deletion import ensure_active, requirement_filter
 from ..services.richtext import rich_content
 from ..services.files import blob,store,text_blocks
 from ..services.document_images import MAX_IMAGE_BYTES,image_dimensions,workspace_image_ids
 from ..services.ai import complete,model_config,SYSTEM_POLICY
 from ..services.journey import context_for
-from ..services.manuscript import assemble_sections,strip_citation_ids,clean_rich_document
+from ..services.manuscript import assemble_sections,strip_citation_ids,clean_rich_document,default_specification_title
 from ..services.processing_tasks import linked_id,linked_requirement,link_document
 from ..services.requirement_packs import assign_specification, lock_active_run_pack
 from ..services.specification_revision import ApplyLocalChange, apply_local_change, next_version_label
@@ -118,18 +118,23 @@ def open_workspace(data:OpenInput,user:User=Depends(current_user),db:Session=Dep
     if w:
         active(db,w,user);db.commit();return bundle(db,w)
     draft=run.result.get('editor_draft',{}) if run else {}
+    requirement_id=linked_id(db,run) if run else doc.requirement_id
     content=draft.get('content',version.content if version else assemble_sections(run.result.get('sections',[])))
     label=next_version_label(version.label) if version else 'V1.0'
     if run and not version and run.inputs.get('_specification_baseline_id'):
         version=require_version(db,run.inputs['_specification_baseline_id'],user)
         doc=db.get(Document,version.document_id)
-        if doc.requirement_id!=linked_id(db,run) or doc.owner_id!=user.id:
+        if doc.requirement_id!=requirement_id or doc.owner_id!=user.id:
             raise HTTPException(409,'基线文档的归属已更改')
         labels=set(db.scalars(select(DocumentVersion.label).where(DocumentVersion.document_id==doc.id)))
         label=next_version_label(version.label)
         while label in labels:
             label=next_version_label(label)
-    w=Workspace(owner_id=user.id,origin_key=key,run_id=run.id if run else None,document_id=doc.id if doc else None,version_id=version.id if version else None,requirement_id=linked_id(db,run) if run else doc.requirement_id,title=draft.get('title') or (doc.title if doc else '软件需求说明书'),label=draft.get('label') or label,base_id=doc.base_id if doc else draft.get('base_id') or None,folder_id=doc.folder_id if doc else draft.get('folder_id') or None,content=content,content_json=(version.provenance.get('rich_text') if version and content==version.content else None),change_note=draft.get('change_note') or (run.inputs.get('_specification_change_note','') if run else ''),sources=(run.citations if run else version.provenance.get('sources',[])))
+    title=draft.get('title') or (doc.title if doc else None)
+    if not title:
+        requirement=db.scalar(select(Requirement).where(Requirement.id==requirement_id,Requirement.owner_id==user.id,requirement_filter())) if requirement_id else None
+        title=default_specification_title(requirement)
+    w=Workspace(owner_id=user.id,origin_key=key,run_id=run.id if run else None,document_id=doc.id if doc else None,version_id=version.id if version else None,requirement_id=requirement_id,title=title,label=draft.get('label') or label,base_id=doc.base_id if doc else draft.get('base_id') or None,folder_id=doc.folder_id if doc else draft.get('folder_id') or None,content=content,content_json=(version.provenance.get('rich_text') if version and content==version.content else None),change_note=draft.get('change_note') or (run.inputs.get('_specification_change_note','') if run else ''),sources=(run.citations if run else version.provenance.get('sources',[])))
     active(db,w,user);db.add(w);db.flush();audit(db,user,'workspace.open',w.id,run_id=w.run_id,version_id=w.version_id);db.commit();return bundle(db,w)
 
 @router.get('/document-workspaces/{id}')
@@ -148,10 +153,14 @@ def apply_specification_local_change(run_id:str,data:ApplyLocalChange,user:User=
     return {'workspace_id':workspace.id}
 
 
-def specification_version(db, version_id, user):
+def comment_version(db, version_id, user):
     version=require_version(db,version_id,user)
-    if db.get(Document,version.document_id).kind!='specification':
-        raise HTTPException(404,'软需版本不存在')
+    document=db.get(Document,version.document_id)
+    if document.kind!='specification' and user.id not in (document.owner_id,version.creator_id) and user.role!='super_admin':
+        assigned=db.scalar(select(ReviewTask.id).join(ReviewRequest,ReviewRequest.id==ReviewTask.request_id)
+                           .where(ReviewRequest.version_id==version_id,ReviewTask.reviewer_id==user.id))
+        if not assigned:
+            raise HTTPException(404,'版本不存在或未授权')
     return version
 
 
@@ -162,15 +171,27 @@ def specification_workspace(db, workspace_id, user, lock=False):
     return workspace
 
 
+def version_comments(version_id, document_id):
+    lineage=select(DocumentVersion.id,DocumentVersion.parent_id).where(
+        DocumentVersion.id==version_id,DocumentVersion.document_id==document_id).cte(recursive=True)
+    lineage=lineage.union(select(DocumentVersion.id,DocumentVersion.parent_id).join(
+        lineage,DocumentVersion.id==lineage.c.parent_id).where(DocumentVersion.document_id==document_id))
+    return or_(DocumentComment.version_id==version_id,DocumentComment.version_id.in_(
+        select(lineage.c.id).join(ReviewRequest,ReviewRequest.version_id==lineage.c.id)))
+
+
 def workspace_comments(workspace):
-    return or_(DocumentComment.workspace_id==workspace.id,
-               DocumentComment.version_id==workspace.version_id) if workspace.version_id else DocumentComment.workspace_id==workspace.id
+    drafts=DocumentComment.workspace_id==workspace.id
+    if not workspace.version_id:
+        return drafts
+    return or_(drafts,version_comments(workspace.version_id,workspace.document_id))
 
 
 def list_comments(db, scope):
-    rows=db.execute(select(DocumentComment,User.display_name).join(User,User.id==DocumentComment.author_id)
+    rows=db.execute(select(DocumentComment,User.display_name,DocumentVersion.label).join(User,User.id==DocumentComment.author_id)
+                    .outerjoin(DocumentVersion,DocumentVersion.id==DocumentComment.version_id)
                     .where(scope).order_by(DocumentComment.created_at,DocumentComment.id))
-    return [{**record(comment),'author_name':name} for comment,name in rows]
+    return [{**record(comment),'author_name':name,'version_label':label} for comment,name,label in rows]
 
 
 def add_comment(db,user,data,*,version_id=None,workspace_id=None):
@@ -217,20 +238,23 @@ def delete_workspace_comment(id:str,comment_id:str,user:User=Depends(current_use
 
 
 @router.get('/versions/{id}/comments')
-def list_version_comments(id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
-    specification_version(db,id,user)
+def list_version_comments(id:str,follow_history:bool=False,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    version=comment_version(db,id,user)
+    if follow_history and db.get(Document,version.document_id).owner_id==user.id:
+        return list_comments(db,version_comments(id,version.document_id))
     return list_comments(db,DocumentComment.version_id==id)
 
 
 @router.post('/versions/{id}/comments')
 def add_version_comment(id:str,data:CommentInput,user:User=Depends(current_user),db:Session=Depends(get_db)):
-    specification_version(db,id,user)
+    version=comment_version(db,id,user)
+    ensure_active(db,'document',version.document_id)
     return add_comment(db,user,data,version_id=id)
 
 
 @router.delete('/versions/{id}/comments/{comment_id}')
 def delete_version_comment(id:str,comment_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
-    write_lock(db);specification_version(db,id,user)
+    write_lock(db);comment_version(db,id,user)
     return delete_comment(db,user,DocumentComment.version_id==id,comment_id)
 
 

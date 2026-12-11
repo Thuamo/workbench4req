@@ -1,12 +1,12 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from jsonschema import validate as validate_schema, ValidationError, SchemaError
 from ..db import get_db
-from ..models import User, Skill, SkillVersion, AgentRun, AgentStep, Outbox, Conversation, DocumentVersion, Document, Question, Requirement, Relation, Folder, ModelConfig
+from ..models import User, Skill, SkillVersion, AgentRun, AgentStep, Outbox, Conversation, DocumentVersion, Document, Question, Requirement, Relation, Folder, ModelConfig, now
 from ..schemas import SkillInput, RunInput
 from ..security import current_user, owned, require_version, require_base, audit, write_lock
 from ..serialize import record
@@ -17,7 +17,7 @@ from ..services.skill_packages import read_skill_package, export_skill_package
 from ..security import digest
 from ..services.outlines import normalize_outline
 from ..services.ledger_fill import workflow as effective_workflow
-from ..services.manuscript import assemble_sections
+from ..services.manuscript import assemble_sections, default_specification_title
 from ..services.processing_tasks import task_context,linked_id,linked_requirement,link_document,task_record,associate_task,queue_agent_run
 from ..services.requirement_initialization import (InitializeInput, LaunchInput, PackLaunchInput, ChangeInput,
                                                   initialize, launch, launch_pack_tasks, launch_change, is_change_skill)
@@ -409,17 +409,27 @@ def run_retry(run_id: str,user: User=Depends(current_user),db: Session=Depends(g
     run=owned(db.scalar(select(AgentRun).where(AgentRun.id==run_id).with_for_update()),user)
     ensure_active(db,'agent_run',run_id)
     lock_active_run_pack(db,linked_id(db,run),run.inputs)
-    if run.status!='failed':
-        raise HTTPException(409,'只能重试失败任务')
+    if run.status not in ('failed','running'):
+        raise HTTPException(409,'只能重试失败或执行中的任务')
     job=db.scalar(select(Outbox).where(Outbox.kind=='agent',Outbox.resource_id==run.id).with_for_update())
-    job.status='pending'
-    job.error=''
-    job.lease_token=None
-    job.lease_until=None
-    run.status='pending'
-    run.error=''
+    if not job:
+        raise HTTPException(409,'任务没有可重试的执行记录')
+    if run.status=='running':
+        if job.status=='retry_requested':
+            return {**record(run),'retry_requested':True}
+        if job.status!='running' or not job.lease_until:
+            raise HTTPException(409,'任务执行状态已变化，请刷新后重试')
+        job.status='retry_requested'
+        job.lease_until=min(job.lease_until,now()+timedelta(seconds=30))
+    else:
+        job.status='pending'
+        job.error=''
+        job.lease_token=None
+        job.lease_until=None
+        run.status='pending'
+        run.error=''
     db.commit()
-    return record(run)
+    return {**record(run),'retry_requested':run.status=='running'}
 
 
 @router.post('/agent-runs/{run_id}/save')
@@ -427,7 +437,7 @@ def save_run(run_id: str,data: dict,user: User=Depends(current_user),db: Session
     write_lock(db)
     run=owned(db.scalar(select(AgentRun).where(AgentRun.id==run_id).with_for_update()),user)
     ensure_active(db,'agent_run',run_id)
-    linked_requirement(db,run,user)
+    context_requirement=linked_requirement(db,run,user)
     if run.status!='completed':
         raise HTTPException(409,'工作流尚未完成')
     if run.inputs.get('_specification_change_mode') in ('manual','partial'):
@@ -444,7 +454,13 @@ def save_run(run_id: str,data: dict,user: User=Depends(current_user),db: Session
         if previous: ensure_active(db,'document',previous.document_id)
         base_id=str(data.get('base_id',''))
         require_base(db,base_id,user)
-        title=str(data.get('title','软件需求说明书')).strip()
+        baseline=require_version(db,run.inputs['_specification_baseline_id'],user) if run.inputs.get('_specification_baseline_id') else None
+        parent=previous or baseline
+        if 'title' in data:
+            title=str(data['title']).strip()
+        else:
+            draft_title=(run.result.get('editor_draft') or {}).get('title')
+            title=draft_title or (db.get(Document,parent.document_id).title if parent else default_specification_title(context_requirement))
         label=str(data.get('label','V1.0')).strip()
         if not title or len(title)>300 or not label or len(label)>80:
             raise HTTPException(422,'标题或版本号无效')
@@ -464,8 +480,6 @@ def save_run(run_id: str,data: dict,user: User=Depends(current_user),db: Session
             folder=db.get(Folder,folder_id)
             if not folder or folder.base_id!=base_id:
                 raise HTTPException(422,'目录不属于所选知识库')
-        baseline=require_version(db,run.inputs['_specification_baseline_id'],user) if run.inputs.get('_specification_baseline_id') else None
-        parent=previous or baseline
         if parent:
             doc=db.scalar(select(Document).where(Document.id==parent.document_id).with_for_update())
             ensure_active(db,'document',doc.id)
@@ -478,7 +492,6 @@ def save_run(run_id: str,data: dict,user: User=Depends(current_user),db: Session
             if not doc.requirement_id:
                 doc.requirement_id=linked_id(db,run)
         else:
-            context_requirement=linked_requirement(db,run,user)
             doc=Document(title=title,owner_id=user.id,base_id=base_id,folder_id=folder_id,kind='specification',requirement_id=context_requirement.id if context_requirement else None)
             db.add(doc)
             db.flush()
@@ -488,7 +501,6 @@ def save_run(run_id: str,data: dict,user: User=Depends(current_user),db: Session
         db.flush()
         run.result={**{key:value for key,value in run.result.items() if key!='editor_draft'},'saved_editor_revision':run.result.get('saved_editor_revision',0)+1,'saved_version_id':version.id,'saved_version_ids':list(dict.fromkeys([*run.result.get('saved_version_ids',[]),version.id]))}
         link_document(db,run,version.id)
-        context_requirement=linked_requirement(db,run,user)
         if context_requirement and context_requirement.state!='published':
             context_requirement.state='specified'
             context_requirement.revision+=1
