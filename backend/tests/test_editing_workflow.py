@@ -61,7 +61,7 @@ def test_imported_columns_edit_history_and_export(setup):
     assert list(rows[0])==columns
     assert list(rows[1])==['测试需求','COL-1','人工修改',0,'自定义值']
     public=clients['other'][0].get('/clarification/tasks').json()
-    assert public[0]['id']==task['id'] and public[0]['can_edit'] is False and public[0]['can_open_requirement'] is False
+    assert public[0]['id']==task['id'] and public[0]['can_edit'] is True and public[0]['can_open_requirement'] is False
 
 
 def test_skill_package_edit_export_and_access_control(setup):

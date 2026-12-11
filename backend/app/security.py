@@ -27,6 +27,8 @@ DEVELOPMENT_READ_ROUTES = {
     '/requirements/{requirement_id}/packs/{pack_id}/clarification-items',
     '/requirements/{requirement_id}/packs/{pack_id}/capability-analysis',
     '/processing-tasks', '/processing-tasks/{id}',
+    '/clarification/tasks', '/clarification/tasks/{task_id}/history',
+    '/clarification/columns', '/clarification/stats', '/clarification/export',
     '/conversations', '/conversations/{conversation_id}/messages',
 }
 DEVELOPMENT_OTHER_ROUTES = {
@@ -34,6 +36,7 @@ DEVELOPMENT_OTHER_ROUTES = {
     ('POST', '/conversations'), ('POST', '/conversations/{conversation_id}/messages'),
     ('PATCH', '/conversations/{conversation_id}'), ('DELETE', '/conversations/{conversation_id}'),
     ('POST', '/versions/{version_id}/export-preview'),
+    ('PATCH', '/clarification/tasks/{task_id}'), ('POST', '/clarification/batch'),
 }
 
 
@@ -58,7 +61,7 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
         path = getattr(request.scope.get('route'), 'path', None)
         if not (request.method in ('GET', 'HEAD') and path in DEVELOPMENT_READ_ROUTES
                 or (request.method, path) in DEVELOPMENT_OTHER_ROUTES):
-            raise HTTPException(403, '开发组成员仅可查看需求与知识库，并使用知识问答')
+            raise HTTPException(403, '当前角色无此权限')
     return user
 
 

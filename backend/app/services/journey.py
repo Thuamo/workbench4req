@@ -5,7 +5,7 @@ from ..serialize import record
 from ..security import can_version, owned
 from .processing_tasks import linked_id,task_context
 from .deletion import active_filter, is_deleted, requirement_filter
-from .document_requirements import requirement_numbers_by_version
+from .document_requirements import requirements_by_version
 
 
 def context_for(db, requirement, kind=None, parent_id=None, run_id=None):
@@ -176,14 +176,16 @@ def work_items(db,user):
             item_versions[key]=version.id
             items.append({'id':key,'title':doc.title,'stage':'review_todo','label':'全部待审核 · 管理员可查看','action':'查看会签任务','created_at':review.created_at.isoformat(),'destination':{'page':'reviews','id':review.id},'requirement_id':None})
     requirement_ids={item['requirement_id'] for item in items if item['requirement_id']}
-    numbers=dict(db.execute(select(Requirement.id,Requirement.number).where(Requirement.id.in_(requirement_ids),requirement_filter())).tuples().all())
-    version_numbers=requirement_numbers_by_version(db,user,set(item_versions.values()),for_review=True)
+    requirements={rid:{'id':rid,'number':number,'title':title} for rid,number,title in db.execute(
+        select(Requirement.id,Requirement.number,Requirement.title).where(Requirement.id.in_(requirement_ids),requirement_filter()))}
+    version_requirements=requirements_by_version(db,user,set(item_versions.values()),for_review=True)
     run_ids=[item['id'].removeprefix('run:') for item in items if item['id'].startswith('run:')]
     latest_steps=dict(db.execute(select(AgentStep.run_id,func.max(AgentStep.created_at)).where(AgentStep.run_id.in_(run_ids)).group_by(AgentStep.run_id)).tuples().all())
     for item in items:
-        associated=set(version_numbers.get(item_versions.get(item['id']),()))
-        if number:=numbers.get(item['requirement_id']): associated.add(number)
-        item['requirement_numbers']=sorted(associated)
+        associated=dict(version_requirements.get(item_versions.get(item['id']),{}))
+        if requirement:=requirements.get(item['requirement_id']): associated[requirement['id']]=requirement
+        item['requirements']=sorted(associated.values(),key=lambda value:(value['number'],value['title'],value['id']))
+        item['requirement_numbers']=sorted({value['number'] for value in associated.values()})
         step=latest_steps.get(item['id'].removeprefix('run:'))
         item['updated_at']=item.get('updated_at') or (step.isoformat() if step else item['created_at'])
     return sorted(items,key=lambda item:item['updated_at'],reverse=True)

@@ -295,3 +295,13 @@ fieldset.file-source-field{max-height:none;overflow:visible}
 
 .ledger-import-table td{overflow-wrap:anywhere;vertical-align:top}
 .ledger-import-table td small{margin-top:4px}
+
+.ledger-date-legacy{display:grid;gap:6px}
+.ledger-cell-editor input{width:100%;min-width:0;font:inherit}
+.ledger-cell-editor>.search-select{display:block;width:100%;min-width:0}
+.requirement-task-table{min-width:580px}
+.requirement-task-table th:first-child{width:34%}
+.requirement-task-table td{overflow-wrap:anywhere}
+.requirement-task-table .button-group{flex-wrap:wrap}
+.requirement-task-outputs{list-style:none;display:grid;gap:4px;padding:0;margin:0}
+.requirement-task-outputs .text-button{text-align:left}

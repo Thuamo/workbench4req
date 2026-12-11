@@ -50,6 +50,12 @@ def lock_ledger(db: Session,user: User):
     db.scalar(select(User).where(User.id==user.id).with_for_update())
 
 
+def lock_ledger_owners(db: Session, task_ids):
+    write_lock(db)
+    owners = select(ClarificationTask.owner_id).where(ClarificationTask.id.in_(task_ids))
+    db.scalars(select(User.id).where(User.id.in_(owners)).order_by(User.id).with_for_update()).all()
+
+
 def has_value(value):
     return value is not None and (not isinstance(value, str) or bool(value.strip()))
 

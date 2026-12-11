@@ -1,6 +1,6 @@
 import type {Version,Run} from './types';
 export type Destination={page:string;id:string;document_id?:string|null;tab?:string;pack?:string|null};
-export type WorkItem={id:string;title:string;stage:string;label:string;action:string;created_at:string;updated_at?:string;destination:Destination;requirement_id?:string|null;requirement_numbers?:string[]};
+export type WorkItem={id:string;title:string;stage:string;label:string;action:string;created_at:string;updated_at?:string;destination:Destination;requirement_id?:string|null;requirement_numbers?:string[];requirements?:{id:string;number:string;title:string}[]};
 
 const reviewStages=new Set(['version_confirmed','review_todo','reviewing','returned','publishing','publish_failed']);
 export function workCategory(stage:string) {

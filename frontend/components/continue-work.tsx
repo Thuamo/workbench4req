@@ -45,15 +45,17 @@ export function ContinueWork({items,isLoading,error,onOpen}: {
     {isLoading?<Loading/>:error&&!items.length?<p role="alert" className="form-error">{error.message}</p>:visible.length ?
       <div id="dashboard-work-list" className="table-wrap dashboard-work-table" tabIndex={0} role="region" aria-label="待办工作列表">
         <table>
-          <thead><tr><th scope="col">需求</th><th scope="col">当前环节</th><th scope="col">更新时间</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">任务</th><th scope="col">当前环节</th><th scope="col">更新时间</th><th scope="col">操作</th></tr></thead>
           <tbody>{visible.map(item=>{
             const category=workCategory(item.stage);
             const Icon=category==='review'?ShieldCheck:category==='clarification'?ClipboardList:FileText;
             const stage=stages[item.stage];
-            const numbers=item.requirement_numbers?.join('、');
+            const requirements=item.requirements?.length
+              ? item.requirements.map(requirement=>({key:requirement.id,label:[requirement.number,requirement.title].filter(Boolean).join(' · ')}))
+              : (item.requirement_numbers??[]).map(number=>({key:number,label:number}));
             const updatedAt=item.updated_at||item.created_at;
             return <tr key={item.id}>
-              <td><div className="dashboard-work-name"><Icon size={17} aria-hidden="true"/><div><strong>{item.title}</strong>{numbers&&<small>{numbers}</small>}</div></div></td>
+              <td><div className="dashboard-work-name"><Icon size={17} aria-hidden="true"/><div><strong>{item.title}</strong>{requirements.map(requirement=><small className="block" key={requirement.key}>{requirement.label}</small>)}</div></div></td>
               <td><span className={'badge '+(stage?.style||'')} title={item.label}>{stage?.label||item.label}</span></td>
               <td><time dateTime={updatedAt} title={updatedAt}>{workbenchTime(updatedAt)}</time></td>
               <td><button type="button" className="text-button dashboard-work-action" onClick={()=>onOpen(item.destination)}>{item.action}<ArrowRight size={14} aria-hidden="true"/></button></td>

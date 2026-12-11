@@ -322,27 +322,37 @@ export function RequirementTaskRows({runs, navigate, openResult, readOnly=false}
 }) {
   const sorted = [...runs].sort((a, b) => taskRank(a.requirement_skill_task ? '' : a.workflow) - taskRank(b.requirement_skill_task ? '' : b.workflow));
 
-  return <>{sorted.map(run => {
+  if (!sorted.length) return null;
+  return <div className="table-wrap"><table className="requirement-task-table">
+    <thead><tr><th scope="col">任务</th><th scope="col">输出文档</th><th scope="col">操作</th></tr></thead>
+    <tbody>{sorted.map(run => {
     const kind = run.workflow;
     const title = (!run.requirement_skill_task && taskLabels[kind]) || run.skill_name || String(run.inputs.task);
     const resultReady = kind === 'clarification' || run.capability_analysis ? run.status === 'completed'
       : !readOnly && canReviewCandidates(run) && (hasCandidates(run) || kind === 'quality' && run.status === 'completed');
     const detailLabel = readOnly ? '任务详情' : run.status === 'awaiting_confirmation' ? '确认提纲'
       : kind === 'ledger_fill' && run.status === 'completed' && !run.result.saved_ledger_task_id ? '查看台账预览' : '任务详情';
-    return <div key={run.id} className="version-row initialization-step">
-      <div><strong>{title}</strong>
+    const outputs = run.output_documents ?? (run.documents ?? []).filter(item=>item.role==='output').map(item=>({
+      document_id:item.document.id,version_id:item.version.id,title:item.document.title,label:item.version.label,
+    }));
+    return <tr key={run.id}>
+      <td><strong>{title}</strong>
         <small className="block muted">{run.stage_label} · {date(run.created_at)}</small>
         {run.error && <small className="block form-error">{run.error}</small>}
-      </div>
-      <div className="button-group">
+      </td>
+      <td>{outputs.length ? <ul className="requirement-task-outputs">{outputs.map(output=><li key={output.version_id}>
+        <button className="text-button" onClick={()=>navigate('document',output.document_id+'~'+output.version_id)}>
+          {output.title} · {output.label}
+        </button>
+      </li>)}</ul> : <span className="muted">—</span>}</td>
+      <td><div className="button-group">
         {!readOnly && !run.read_only && <RetryTaskButton run={run}/>}
         {resultReady && <button className="text-button" onClick={() => openResult(run)}>查看结果</button>}
-        {!readOnly && kind === 'specification' && run.status === 'completed' && <button className="text-button" onClick={() => navigate('editor', `run~${run.id}`)}>编辑软需</button>}
+        {!readOnly && !run.read_only && kind === 'specification' && run.status === 'completed' && <button className="text-button" onClick={() => navigate('editor', `run~${run.id}`)}>编辑软需</button>}
         <button className="secondary" onClick={() => navigate('task', run.id)}>{detailLabel}</button>
         {!readOnly && !run.read_only && <DeleteRecordButton kind="agent_run" id={run.id} title={title}
           disabledReason={run.status === 'running' ? '任务执行中，结束后可删除' : undefined}/>}
-      </div>
-    </div>;
-  })}</>;
+      </div></td>
+    </tr>;
+  })}</tbody></table></div>;
 }
-

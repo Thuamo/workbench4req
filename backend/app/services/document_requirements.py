@@ -8,11 +8,16 @@ from .processing_tasks import readable_requirements
 
 
 def requirement_numbers_by_version(db, user, version_ids, *, for_review=False):
-    numbers = defaultdict(set)
-    if not version_ids:
-        return numbers
+    return defaultdict(set, {version_id: {requirement['number'] for requirement in requirements.values()}
+                             for version_id, requirements in requirements_by_version(db, user, version_ids, for_review=for_review).items()})
 
-    visible_versions = select(DocumentVersion.id, Requirement.number).where(DocumentVersion.id.in_(version_ids))
+
+def requirements_by_version(db, user, version_ids, *, for_review=False):
+    requirements = defaultdict(dict)
+    if not version_ids:
+        return requirements
+
+    visible_versions = select(DocumentVersion.id, Requirement.id, Requirement.number, Requirement.title).where(DocumentVersion.id.in_(version_ids))
     # The direct link is document metadata. Reverse links can also come from private requirements.
     direct = (visible_versions.select_from(DocumentVersion)
               .join(Document, Document.id == DocumentVersion.document_id)
@@ -31,6 +36,6 @@ def requirement_numbers_by_version(db, user, version_ids, *, for_review=False):
                       .join(Requirement, Requirement.id == RequirementPack.requirement_id)
                       .where(related_scope, active_filter('requirement_pack', RequirementPack.id)))
 
-    for version_id, number in db.execute(union_all(direct, sources, pack_documents)):
-        numbers[version_id].add(number)
-    return numbers
+    for version_id, requirement_id, number, title in db.execute(union_all(direct, sources, pack_documents)):
+        requirements[version_id][requirement_id] = {'id': requirement_id, 'number': number, 'title': title}
+    return requirements

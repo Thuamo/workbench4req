@@ -21,7 +21,7 @@ def test_public_list_history_export_stats_and_private_link_permissions(setup):
         rows=client.get('/clarification/tasks').json()
         assert {r['id'] for r in rows}=={a['id'],b['id']}
         row=next(r for r in rows if r['id']==a['id'])
-        assert row['can_edit']==(name=='member')
+        assert row['can_edit'] is True
         assert row['can_open_requirement']==(name in ('member','admin'))
         assert client.get('/clarification/tasks/'+a['id']+'/history').status_code==200
         layout=client.get('/clarification/columns').json()
@@ -43,8 +43,25 @@ def test_public_list_history_export_stats_and_private_link_permissions(setup):
     assert workspace.json()['requirement']['can_edit'] is False
     assert admin.patch('/requirements/'+req['id']+'?expected_revision=1',
                        json={'number':'PUB-01','title':'跨账号修改'}).status_code==404
-    assert other.patch('/clarification/tasks/'+a['id'],json={'fields':a['fields'],'expected_revision':1}).status_code==404
-    assert other.post('/clarification/batch',json={'items':[{'id':a['id'],'expected_revision':1,'status':'completed'}]}).status_code==404
+    with SessionLocal() as db:
+        db.get(User,clients['review_b'][1]).role='development_member'
+        db.commit()
+    developer=clients['review_b'][0]
+    assert developer.get('/clarification/tasks').status_code==200
+    assert developer.get('/clarification/columns').status_code==200
+    edit=developer.patch('/clarification/tasks/'+a['id'],json={
+        'fields':{**a['fields'],'澄清时间':'2026-12-11T14:30','澄清结果':'澄清中'},
+        'status':'in_progress','expected_revision':1,
+    })
+    assert edit.status_code==200,edit.text
+    assert edit.json()['owner_id']==clients['member'][1] and edit.json()['requirement_id']==req['id']
+    assert member.patch('/clarification/tasks/'+a['id'],json={'fields':a['fields'],'expected_revision':1}).status_code==409
+    assert other.patch('/clarification/tasks/'+a['id'],json={
+        'fields':a['fields'],'expected_revision':2,'requirement_id':'another-requirement',
+    }).status_code==403
+    assert other.post('/clarification/batch',json={'items':[{'id':a['id'],'expected_revision':2,'status':'completed'}]}).status_code==200
+    history=developer.get('/clarification/tasks/'+a['id']+'/history').json()
+    assert history[-2]['actor_id']==clients['review_b'][1] and history[-1]['actor_id']==clients['other'][1]
     assert other.request('DELETE','/records/clarification_task/'+a['id'],json={'confirm':True}).status_code==404
     with TestClient(app) as anonymous:
         for path in ('/clarification/tasks','/clarification/export','/clarification/columns','/clarification/stats','/clarification/tasks/'+a['id']+'/history'):

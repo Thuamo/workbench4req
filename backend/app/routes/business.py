@@ -11,7 +11,7 @@ from ..security import current_user, owned, require_version, can_version, audit,
 from ..serialize import record
 from ..services.files import validate
 from ..services.ledger import (import_ledger, export_ledger, ledger_columns, public_ledger_columns, preview_ledger,
-                               lock_ledger, ledger_import_batches, undo_ledger_import)
+                               lock_ledger, lock_ledger_owners, ledger_import_batches, undo_ledger_import)
 from ..config import settings
 from ..services.journey import requirement_record, context_for, version_stage, run_stage, work_items, conclusion_changed_after
 
@@ -450,7 +450,7 @@ def tasks(q: str='',status: str='',user: User=Depends(current_user),db: Session=
     rows=db.scalars(select(ClarificationTask).where(active_filter('clarification_task',ClarificationTask.id)).order_by(ClarificationTask.created_at.desc(),ClarificationTask.id)).all()
     people={u.id:u.display_name for u in db.scalars(select(User)).all()}
     accessible=set(db.scalars(select(Requirement.id).where(readable_requirements(user))).all())
-    return [{**record(t),'owner_name':people.get(t.owner_id,'登记人'),'can_edit':t.owner_id==user.id,
+    return [{**record(t),'owner_name':people.get(t.owner_id,'登记人'),'can_edit':True,
              'can_delete':t.owner_id==user.id or user.role=='super_admin','can_open_requirement':t.requirement_id in accessible}
             for t in rows if (not status or t.status==status) and (not q or q.lower() in str(t.fields).lower())]
 
@@ -488,19 +488,29 @@ def task_create(data: TaskInput,user: User=Depends(current_user),db: Session=Dep
 
 @router.patch('/clarification/tasks/{task_id}')
 def task_edit(task_id: str,data: TaskInput,user: User=Depends(current_user),db: Session=Depends(get_db)):
-    lock_ledger(db,user)
-    task=owned(db.get(ClarificationTask,task_id),user)
-    ensure_active(db,'clarification_task',task_id)
+    lock_ledger_owners(db,[task_id])
+    task=editable_ledger_task(db,task_id)
     if task.revision!=data.expected_revision:
         raise HTTPException(409,'台账已经修改，请刷新')
-    validate_task_links(db,user,data,task)
+    if task.owner_id==user.id:
+        validate_task_links(db,user,data,task)
+        task.requirement_id=data.requirement_id
+    elif data.requirement_id and data.requirement_id!=task.requirement_id:
+        raise HTTPException(403,'只有登记人可以更改台账的需求关联')
     task.fields=data.fields
     task.status=data.status
-    task.requirement_id=data.requirement_id
     task.revision+=1
     db.add(TaskHistory(task_id=task.id,actor_id=user.id,fields=task.fields,revision=task.revision))
     db.commit()
     return record(task)
+
+
+def editable_ledger_task(db,task_id):
+    task=db.get(ClarificationTask,task_id)
+    if not task:
+        raise HTTPException(404,'台账不存在')
+    ensure_active(db,'clarification_task',task_id)
+    return task
 
 
 @router.get('/clarification/tasks/{task_id}/history')
@@ -513,14 +523,18 @@ def task_history(task_id: str,user: User=Depends(current_user),db: Session=Depen
 
 @router.post('/clarification/batch')
 def batch_tasks(data: dict,user: User=Depends(current_user),db: Session=Depends(get_db)):
-    lock_ledger(db,user)
     changes=data.get('items',[])
     if not isinstance(changes,list) or not 1<=len(changes)<=500:
         raise HTTPException(422,'批量操作限1至500条')
+    if any(not isinstance(change,dict) or not isinstance(change.get('id'),str) for change in changes):
+        raise HTTPException(422,'缺少有效的台账编号')
+    ids=[change['id'] for change in changes]
+    if len(set(ids))!=len(ids):
+        raise HTTPException(422,'不能重复选择同一条台账')
+    lock_ledger_owners(db,ids)
     rows=[]
     for change in changes:
-        task=owned(db.get(ClarificationTask,change.get('id')),user)
-        ensure_active(db,'clarification_task',task.id)
+        task=editable_ledger_task(db,change['id'])
         if task.revision!=change.get('expected_revision'):
             raise HTTPException(409,'部分台账已修改；本次批量更新未应用')
         if change.get('status') not in ('pending','in_progress','completed','not_needed'):

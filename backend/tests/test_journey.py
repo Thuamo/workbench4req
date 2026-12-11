@@ -52,10 +52,14 @@ def test_workspace_review_and_notification_destinations_are_authorized(setup):
     workspace=member.get('/requirements/'+requirement['id']+'/workspace').json()
     assert workspace['stage']['code']=='reviewing'
     assert workspace['reviews'][0]['id']==review.json()['id']
+    task=next(run for run in workspace['runs'] if run['id']==run_id)
+    assert task['output_documents']==[{'document_id':saved['document_id'],'version_id':saved['id'],
+                                      'title':'审核动线','label':'V1.0'}]
     reviewer=clients['review_a'][0]
     review_id=review.json()['id']
     item=next(item for item in reviewer.get('/work-items').json() if item['destination']['id']==review_id)
     assert item['stage']=='review_todo' and item['requirement_numbers']==[requirement['number']]
+    assert item['requirements']==[{key:requirement[key] for key in ('id','number','title')}]
     assert item['updated_at']==item['created_at']
     notifications=reviewer.get('/notifications').json()
     assert any(n['destination'] and n['destination']['page'] in ('reviews','document') for n in notifications)

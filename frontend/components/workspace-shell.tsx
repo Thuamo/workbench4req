@@ -22,7 +22,7 @@ import {ProcessingTaskPage} from './processing-tasks';
 import {GenerationLauncher} from './generation-launcher';
 const pages:{key:PageKey;label:string;icon:typeof LayoutDashboard;role?:string}[]=[{key:'dashboard',label:'工作台首页',icon:LayoutDashboard},{key:'requirements',label:'需求分析与关联',icon:Sparkles},{key:'clarification',label:'需求澄清计划',icon:CalendarCheck2},{key:'knowledge',label:'需求知识库',icon:Library},{key:'chat',label:'知识问答',icon:MessageSquare},{key:'skills',label:'技能库',icon:Sparkles},{key:'reviews',label:'审核工作台',icon:ShieldCheck},{key:'admin',label:'系统管理',icon:Settings2,role:'super_admin'}];
 const allowed=new Set([...pages.map(p=>p.key),'run','requirement','document','generate','editor','task']);
-const developmentPages = new Set<PageKey>(['knowledge','requirements','requirement','task','document','chat']);
+const developmentPages = new Set<PageKey>(['knowledge','requirements','requirement','task','document','chat','clarification']);
 function defaultReturn(route:WorkspaceRoute):WorkspaceRoute|undefined {
  switch(route.page){
   case 'requirement':return {page:'requirements',id:'business'};

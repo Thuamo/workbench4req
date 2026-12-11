@@ -87,7 +87,7 @@ def test_development_member_permissions(setup):
         ('POST', '/requirements'), ('PATCH', f'/requirements/{rid}'),
         ('POST', f'/requirements/{rid}/initialize-tasks'), ('PATCH', f'/relations/{relation_id}'),
         ('POST', '/documents/upload'), ('POST', f"/versions/{formal['id']}/comments"),
-        ('GET', '/clarification/tasks'), ('GET', '/skills'), ('GET', '/admin/users'),
+        ('POST', '/clarification/tasks'), ('GET', '/skills'), ('GET', '/admin/users'),
     ]:
         response = dev.request(method, path, json={})
         assert response.status_code == 403, (method, path, response.text)

@@ -136,6 +136,10 @@ def task_record(db,run,user,detail=False):
     if version.config['workflow']=='qa' and run.status=='completed':code,label,action='completed','已完成','查看结果'
     if run.inputs.get('_initialization_run_id') and run.status=='completed':code,label,action='completed','质量核查已完成','查看核查结果'
     docs=task_documents(db,run,user)
+    outputs=[{'document_id':item['document']['id'],'version_id':item['version']['id'],
+              'title':item['document']['title'],'label':item['version']['label']}
+             for item in docs if item['role']=='output']
+    output_summary={'output_documents':outputs,'output_count':len({item['document_id'] for item in outputs})}
     if run.result.get('saved_analysis_confirmed') and selected_workflow not in ('specification','ledger_fill'):code,label,action='completed','分析已确认','查看分析与来源'
     completed=code in ('completed','published','version_confirmed','historical')
     requirement_skill_task=bool(run.inputs.get('_requirement_skill_task'))
@@ -146,7 +150,7 @@ def task_record(db,run,user,detail=False):
                 'requirement_id':rid,'requirement':{'id':rid,'number':requirement.number,'title':requirement.title} if requirement else None,
                 'workflow':selected_workflow,'skill_name':skill.name,'stage':code,'stage_label':label,'requirement_skill_task':requirement_skill_task,
                 'read_only':True,
-                'business_completed':completed,'output_count':len({d['document']['id'] for d in docs if d['role']=='output'}),
+                'business_completed':completed,**output_summary,
                 **({'documents':docs} if detail else {})}
     if detail:
         from .identity import ledger_matches
@@ -155,7 +159,7 @@ def task_record(db,run,user,detail=False):
             suggestions=ledger_matches(db,user,{'需求编号':run.inputs.get('task','')+' '+ ' '.join(d['document']['title']+' '+d['version']['filename'] for d in docs if d['role']=='input')})
         return {**task_record(db,run,user),'documents':docs,'requirement_candidates':suggestions}
     retry_requested=run.status=='running' and db.scalar(select(Outbox.status).where(Outbox.kind=='agent',Outbox.resource_id==run.id))=='retry_requested'
-    return {**record(run),**pack,'requirement_id':rid,'requirement':record(requirement) if requirement else None,'task_revision':context.revision if context else 1,'needs_review':bool(context and context.needs_review),'workflow':selected_workflow,'skill_name':skill.name,'requirement_skill_task':requirement_skill_task,'business_completed':completed,'stage':code,'stage_label':label,'next_action':action,'retry_requested':retry_requested,'output_count':len({d['document']['id'] for d in docs if d['role']=='output'}),**({'documents':docs} if detail else {})}
+    return {**record(run),**pack,'requirement_id':rid,'requirement':record(requirement) if requirement else None,'task_revision':context.revision if context else 1,'needs_review':bool(context and context.needs_review),'workflow':selected_workflow,'skill_name':skill.name,'requirement_skill_task':requirement_skill_task,'business_completed':completed,'stage':code,'stage_label':label,'next_action':action,'retry_requested':retry_requested,**output_summary}
 
 
 def associate_task(db,run,user,requirement_id,expected_revision):
